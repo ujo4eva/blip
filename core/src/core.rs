@@ -111,6 +111,41 @@ pub(crate) async fn chat_list(
     chats
 }
 
+/// Look for the most recent stored copy of a sent message in a thread.
+async fn recent_message(
+    manager: &Manager<SqliteStore, Registered>,
+    thread: &Thread,
+    body: &str,
+    our_aci: &str,
+) -> Option<Message> {
+    let presage_thread = from_thread(thread, our_aci);
+    let store = manager.store();
+    let range = 0..u64::MAX;
+    let iter = store
+        .messages(&presage_thread, range)
+        .await
+        .ok()?;
+    // collect then scan newest-first (the box dyn iterator isn't double-ended)
+    let mut contents: Vec<_> = iter.flatten().collect();
+    while let Some(content) = contents.pop() {
+        let sent = content.timestamp();
+        if let ContentBody::DataMessage(data) = &content.body {
+            if data.body.as_deref() == Some(body) {
+                return Some(Message {
+                    thread: thread.clone(),
+                    id: sent,
+                    sender_aci: None,
+                    sender_name: None,
+                    body: body.to_string(),
+                    outgoing: true,
+                    sent_at: sent,
+                });
+            }
+        }
+    }
+    None
+}
+
 struct Session {
     manager: Manager<SqliteStore, Registered>,
     our_aci: String,
@@ -124,6 +159,27 @@ impl Session {
             .map_err(|e| format!("not linked yet: {e:?}"))?;
         let aci = manager.registration_data().service_ids.aci;
         Ok(Self { manager, our_aci: aci.to_string() })
+    }
+
+    /// Read back the message we just sent from the store, as a UI event.
+    ///
+    /// presage saves outgoing messages into the store (that's why Signal
+    /// Desktop sees them), but it doesn't echo them on the message stream,
+    /// so we emit the event ourselves.
+    async fn last_sent_message(&self, thread: &Thread, body: &str) -> Option<Message> {
+        let our_aci = self.our_aci.clone();
+        let mut attempts = 0;
+        loop {
+            let recent = recent_message(&self.manager, thread, body, &our_aci).await;
+            if let Some(message) = recent {
+                return Some(message);
+            }
+            attempts += 1;
+            if attempts > 3 {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
     }
 
     async fn send_text(&mut self, thread: &Thread, body: &str) -> Result<(), String> {
@@ -247,6 +303,10 @@ async fn async_main(
                     Command::SendText { thread, body } => {
                         if let Err(e) = session.send_text(&thread, &body).await {
                             let _ = event_tx.send(Event::Error(format!("send: {e}")));
+                        } else if let Some(message) =
+                            session.last_sent_message(&thread, &body).await
+                        {
+                            let _ = event_tx.send(Event::Message(message));
                         }
                     }
                     Command::Link { .. } => {
