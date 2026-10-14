@@ -1,0 +1,15 @@
+[package]
+name = "blip"
+description = "blip: an unofficial, native Signal messenger client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blip-core = { path = "../core" }
+eframe = "0.33"
+
+[[bin]]
+name = "blip"
+path = "src/main.rs"

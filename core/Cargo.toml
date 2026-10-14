@@ -1,0 +1,12 @@
+[package]
+name = "blip-core"
+description = "Signal protocol core for blip: presage/libsignal wrapper with an event-driven API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+presage = { workspace = true }
+presage-store-sqlite = { workspace = true }
+tokio = { workspace = true }

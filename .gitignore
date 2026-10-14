@@ -1,0 +1,8 @@
+/target
+debug/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.png
+blip.log
