@@ -15,7 +15,7 @@ use presage_store_sqlite::SqliteStore;
 
 use crate::commands::Command;
 use crate::events::Event;
-use crate::model::{Message, Thread};
+use crate::model::{Chat, Message, Thread};
 
 pub fn data_dir() -> PathBuf {
     let home = env::var("HOME").expect("HOME not set");
@@ -36,9 +36,16 @@ async fn open_store() -> Result<SqliteStore, String> {
     .map_err(|e| e.to_string())
 }
 
-pub(crate) fn to_thread(thread: &PresageThread) -> Thread {
+pub(crate) fn to_thread(thread: &PresageThread, our_aci: &str) -> Thread {
     match thread {
-        PresageThread::Contact(id) => Thread::Contact(id.service_id_string()),
+        PresageThread::Contact(id) => {
+            let id = id.service_id_string();
+            if id == our_aci {
+                Thread::NoteToSelf
+            } else {
+                Thread::Contact(id)
+            }
+        }
         PresageThread::Group(key) => Thread::Group(*key),
     }
 }
@@ -53,6 +60,55 @@ pub(crate) fn from_thread(thread: &Thread, our_aci: &str) -> PresageThread {
             ServiceId::parse_from_service_id_string(our_aci).expect("our ACI is valid"),
         ),
     }
+}
+
+/// Snapshot of all known chats: Note to Self, synced contacts, cached groups.
+pub(crate) async fn chat_list(
+    manager: &Manager<SqliteStore, Registered>,
+    our_aci: &str,
+) -> Vec<Chat> {
+    let mut chats = vec![Chat {
+        thread: Thread::NoteToSelf,
+        title: "Note to Self".into(),
+        is_group: false,
+    }];
+
+    let store = manager.store();
+    if let Ok(iter) = store.contacts().await {
+        for contact in iter.flatten() {
+            let aci = ServiceId::Aci(contact.uuid.into()).service_id_string();
+            if aci == our_aci {
+                continue;
+            }
+            let title = if contact.name.is_empty() {
+                contact
+                    .phone_number
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| aci.clone())
+            } else {
+                contact.name
+            };
+            chats.push(Chat {
+                thread: Thread::Contact(aci),
+                title,
+                is_group: false,
+            });
+        }
+    }
+    if let Ok(iter) = store.groups().await {
+        for (key, group) in iter.flatten() {
+            chats.push(Chat {
+                thread: Thread::Group(key),
+                title: if group.title.is_empty() {
+                    "Unnamed group".into()
+                } else {
+                    group.title
+                },
+                is_group: true,
+            });
+        }
+    }
+    chats
 }
 
 struct Session {
@@ -113,8 +169,8 @@ impl fmt::Debug for Session {
 
 /// Handle to the running core: send commands, receive events.
 pub struct SignalCore {
-    /// Send commands to the core thread.
-    pub commands: mpsc::Sender<Command>,
+    /// Send commands to the core thread (non-blocking).
+    pub commands: tokio::sync::mpsc::UnboundedSender<Command>,
     /// Events from the core (also drives repaints).
     pub events: mpsc::Receiver<Event>,
 }
@@ -122,11 +178,15 @@ pub struct SignalCore {
 impl SignalCore {
     /// Spawn the core thread. Blocks until the session is loaded (or fails).
     pub fn spawn() -> Result<Self, String> {
-        let (command_tx, command_rx) = mpsc::channel();
+        let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
 
+        // presage's protocol futures are very large: the default 2 MB spawned
+        // thread stack overflows inside libsignal. 32 MB matches what other
+        // presage-based clients need.
         std::thread::Builder::new()
             .name("blip-core".into())
+            .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -141,12 +201,15 @@ impl SignalCore {
     }
 }
 
-async fn async_main(command_rx: mpsc::Receiver<Command>, event_tx: mpsc::Sender<Event>) {
+async fn async_main(
+    mut command_rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
+    event_tx: mpsc::Sender<Event>,
+) {
     let mut session = match Session::load().await {
         Ok(s) => s,
         Err(e) => {
             let _ = event_tx.send(Event::Error(format!("session: {e}")));
-            drain_until_shutdown(command_rx);
+            drain_until_shutdown(command_rx).await;
             return;
         }
     };
@@ -159,6 +222,10 @@ async fn async_main(command_rx: mpsc::Receiver<Command>, event_tx: mpsc::Sender<
             .phone_number
             .to_string(),
     });
+
+    // Chat list bootstrap: Note to Self + synced contacts + known groups.
+    let chats = chat_list(&session.manager, &session.our_aci).await;
+    let _ = event_tx.send(Event::Chats(chats));
 
     // The message stream has !Send futures: it must live on a LocalSet task.
     let stream_manager = session.manager.clone();
@@ -175,7 +242,7 @@ async fn async_main(command_rx: mpsc::Receiver<Command>, event_tx: mpsc::Sender<
     // Process commands until ShutDown, on the same LocalSet.
     local
         .run_until(async move {
-            while let Ok(command) = command_rx.recv() {
+            while let Some(command) = command_rx.recv().await {
                 match command {
                     Command::SendText { thread, body } => {
                         if let Err(e) = session.send_text(&thread, &body).await {
@@ -199,8 +266,8 @@ async fn async_main(command_rx: mpsc::Receiver<Command>, event_tx: mpsc::Sender<
     command_task.abort();
 }
 
-fn drain_until_shutdown(command_rx: mpsc::Receiver<Command>) {
-    for command in command_rx {
+async fn drain_until_shutdown(mut command_rx: tokio::sync::mpsc::UnboundedReceiver<Command>) {
+    while let Some(command) = command_rx.recv().await {
         if matches!(command, Command::ShutDown) {
             break;
         }
@@ -248,7 +315,7 @@ async fn normalize(
     our_aci: &str,
     manager: &Manager<SqliteStore, Registered>,
 ) -> Option<Event> {
-    let thread = to_thread(&PresageThread::try_from(content).ok()?);
+    let thread = to_thread(&PresageThread::try_from(content).ok()?, our_aci);
     let sender_aci = content.metadata.sender.service_id_string();
 
     let body = match &content.body {

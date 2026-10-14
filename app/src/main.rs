@@ -1,4 +1,6 @@
-use blip_core::{demo, Command, Event, Message, Thread};
+use std::sync::{mpsc, Arc, Mutex};
+
+use blip_core::{demo, Chat, Command, Event, Message, Thread};
 use eframe::egui;
 
 mod link_screen;
@@ -23,13 +25,14 @@ enum Backend {
     Demo,
     /// The real Signal core thread.
     Live {
-        commands: std::sync::mpsc::Sender<Command>,
+        commands: tokio::sync::mpsc::UnboundedSender<Command>,
     },
     /// Not linked; waiting to start provisioning.
     Unlinked,
 }
 
 struct ChatEntry {
+    thread: Thread,
     title: String,
     is_group: bool,
     messages: Vec<Message>,
@@ -41,43 +44,51 @@ struct BlipApp {
     selected: Option<usize>,
     draft: String,
     status: String,
+    /// Events received from the core thread since the last frame.
+    inbox: Arc<Mutex<mpsc::Receiver<Event>>>,
 }
 
 impl BlipApp {
     fn new(cc: &eframe::CreationContext, demo_mode: bool) -> Self {
-        // Warm up the egui fonts once.
-        let _ = cc.egui_ctx.pixels_per_point();
-
         if demo_mode {
             let chats = demo::sample_chats()
                 .into_iter()
-                .map(|chat| ChatEntry {
-                    title: chat.title,
-                    is_group: chat.is_group,
-                    messages: demo::sample_messages(&chat.thread),
+                .map(|chat| {
+                    let messages = demo::sample_messages(&chat.thread);
+                    ChatEntry {
+                        thread: chat.thread,
+                        title: chat.title,
+                        is_group: chat.is_group,
+                        messages,
+                    }
                 })
                 .collect();
+            let (_tx, rx) = mpsc::channel();
             return Self {
                 backend: Backend::Demo,
                 chats,
                 selected: Some(0),
                 draft: String::new(),
                 status: "demo mode".into(),
+                inbox: Arc::new(Mutex::new(rx)),
             };
         }
 
+        let (tx, rx) = mpsc::channel::<Event>();
+        let inbox = Arc::new(Mutex::new(rx));
         let mut app = Self {
             backend: Backend::Unlinked,
             chats: Vec::new(),
             selected: None,
             draft: String::new(),
             status: "not linked".into(),
+            inbox: inbox.clone(),
         };
-        app.connect();
+        app.connect(cc.egui_ctx.clone(), tx);
         app
     }
 
-    fn connect(&mut self) {
+    fn connect(&mut self, ctx: egui::Context, tx: mpsc::Sender<Event>) {
         match blip_core::SignalCore::spawn() {
             Ok(core) => {
                 self.backend = Backend::Live {
@@ -85,11 +96,17 @@ impl BlipApp {
                 };
                 self.status = "connecting…".into();
                 let events = core.events;
-                std::thread::spawn(move || {
-                    for event in events {
-                        forward_event(event);
-                    }
-                });
+                std::thread::Builder::new()
+                    .name("blip-events".into())
+                    .spawn(move || {
+                        while let Ok(event) = events.recv() {
+                            if tx.send(event).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                        }
+                    })
+                    .expect("failed to spawn event thread");
             }
             Err(e) => {
                 self.status = format!("core failed to start: {e}");
@@ -97,49 +114,99 @@ impl BlipApp {
         }
     }
 
-    fn push_message(&mut self, message: Message) {
-        let title = match (&message.thread, &message.sender_name) {
-            (Thread::Contact(_), Some(name)) => name.clone(),
-            (Thread::NoteToSelf, _) => "Note to Self".to_string(),
-            (Thread::Group(_), _) => "Group".to_string(),
-            (thread, None) => thread.to_string(),
+    /// Drain all pending core events into local state.
+    fn pump_events(&mut self) {
+        // std::sync::Mutex lock scope; take everything out at once.
+        let events: Vec<Event> = {
+            let rx = self.inbox.lock().expect("inbox poisoned");
+            rx.try_iter().collect()
         };
-        let existing = self
+        for event in events {
+            self.handle_event(event);
+        }
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Linked { aci, phone } => {
+                self.status = format!("linked as {phone}");
+                let _ = aci;
+            }
+            Event::Chats(chats) => {
+                for chat in chats {
+                    self.upsert_chat(chat);
+                }
+            }
+            Event::Message(message) => {
+                self.push_message(message);
+            }
+            Event::Synced => {
+                self.status = "synced".into();
+            }
+            Event::Error(e) => {
+                self.status = format!("error: {e}");
+            }
+            Event::LinkFailed(e) => {
+                self.status = format!("link failed: {e}");
+            }
+            Event::QrCode { .. } | Event::Status { .. } => {}
+        }
+    }
+
+    fn upsert_chat(&mut self, chat: Chat) {
+        if self.chats.iter().any(|entry| entry.thread == chat.thread) {
+            return;
+        }
+        self.chats.push(ChatEntry {
+            thread: chat.thread,
+            title: chat.title,
+            is_group: chat.is_group,
+            messages: Vec::new(),
+        });
+    }
+
+    fn push_message(&mut self, message: Message) {
+        let idx = match self
             .chats
-            .iter_mut()
-            .find(|c| message_matches_title(c, &message, &title));
-        let entry = match existing {
-            Some(entry) => entry,
+            .iter()
+            .position(|entry| entry.thread == message.thread)
+        {
+            Some(idx) => idx,
             None => {
+                let title = match (&message.thread, &message.sender_name) {
+                    (Thread::NoteToSelf, _) => "Note to Self".to_string(),
+                    (_, Some(name)) => name.clone(),
+                    (thread, None) => thread.to_string(),
+                };
                 self.chats.push(ChatEntry {
-                    title: title.clone(),
+                    thread: message.thread.clone(),
+                    title,
                     is_group: matches!(message.thread, Thread::Group(_)),
                     messages: Vec::new(),
                 });
-                self.chats.last_mut().expect("just pushed")
+                self.chats.len() - 1
             }
         };
-        if entry
-            .messages
-            .last()
-            .is_none_or(|last| last.id != message.id)
-        {
+        let entry = &mut self.chats[idx];
+        if entry.messages.iter().all(|last| last.id != message.id) {
             entry.messages.push(message);
         }
     }
 
     fn send_draft(&mut self) {
-        let Some(idx) = self.selected else { return };
         let body = self.draft.trim().to_string();
         if body.is_empty() {
             return;
         }
-        let Some(entry) = self.chats.get(idx) else { return };
+        let Some(idx) = self.selected else { return };
+        let Some(thread) = self.chats.get(idx).map(|e| e.thread.clone()) else {
+            return;
+        };
 
         match &self.backend {
             Backend::Demo => {
                 let message = Message {
-                    thread: demo_thread_for(entry),
+                    thread: thread.clone(),
                     id: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
@@ -155,10 +222,7 @@ impl BlipApp {
                 }
             }
             Backend::Live { commands } => {
-                let _ = commands.send(Command::SendText {
-                    thread: demo_thread_for(entry),
-                    body,
-                });
+                let _ = commands.send(Command::SendText { thread, body });
             }
             Backend::Unlinked => {}
         }
@@ -166,41 +230,10 @@ impl BlipApp {
     }
 }
 
-fn demo_thread_for(entry: &ChatEntry) -> Thread {
-    if entry.title == "Note to Self" {
-        Thread::NoteToSelf
-    } else if entry.is_group {
-        Thread::Group([2u8; 32])
-    } else if entry.title == "Ada Lovelace" {
-        Thread::Contact("ada-lovelace".into())
-    } else {
-        Thread::Contact(entry.title.clone())
-    }
-}
-
-fn message_matches_title(entry: &ChatEntry, message: &Message, title: &str) -> bool {
-    match (&message.thread, &message.sender_name) {
-        (Thread::Contact(_), Some(name)) => entry.title == *name,
-        (Thread::NoteToSelf, _) => entry.title == "Note to Self",
-        (Thread::Group(_), _) => entry.title == *title,
-        _ => false,
-    }
-}
-
-fn forward_event(event: Event) {
-    // Events are consumed by the UI thread through a channel; for now, log.
-    match event {
-        Event::Linked { aci, .. } => eprintln!("blip: linked ({aci})"),
-        Event::Message(m) => eprintln!("blip: message: {} {}", m.sender_aci.unwrap_or_default(), m.body),
-        Event::Synced => eprintln!("blip: synced"),
-        Event::Error(e) => eprintln!("blip: error: {e}"),
-        Event::LinkFailed(e) => eprintln!("blip: link failed: {e}"),
-        _ => {}
-    }
-}
-
 impl eframe::App for BlipApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump_events();
+
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("blip");
@@ -211,7 +244,7 @@ impl eframe::App for BlipApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             match self.backend {
                 Backend::Demo | Backend::Live { .. } => self.show_chats(ui),
-                Backend::Unlinked => link_screen::show(ui, &mut || self.connect()),
+                Backend::Unlinked => link_screen::show(ui, &self.status),
             }
         });
     }
@@ -220,21 +253,24 @@ impl eframe::App for BlipApp {
 impl BlipApp {
     fn show_chats(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            // Chat list on the left.
             ui.allocate_ui_with_layout(
-                egui::Vec2::new(200.0, ui.available_height()),
+                egui::Vec2::new(220.0, ui.available_height()),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     for (idx, chat) in self.chats.iter().enumerate() {
                         let is_selected = self.selected == Some(idx);
-                        if ui.selectable_label(is_selected, &chat.title).clicked() {
+                        let label = if chat.is_group {
+                            format!("{} · group", chat.title)
+                        } else {
+                            chat.title.clone()
+                        };
+                        if ui.selectable_label(is_selected, label).clicked() {
                             self.selected = Some(idx);
                         }
                     }
                 },
             );
             ui.separator();
-            // Messages + composer on the right.
             self.show_thread(ui);
         });
     }
@@ -267,19 +303,26 @@ impl BlipApp {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         for (outgoing, text) in rows {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::TOP),
-                                |ui| {
-                                    if outgoing {
+                            if outgoing {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
                                         ui.label(
                                             egui::RichText::new(text)
-                                                .background_color(ui.visuals().faint_bg_color),
+                                                .background_color(
+                                                    ui.visuals().faint_bg_color,
+                                                ),
                                         );
-                                    } else {
+                                    },
+                                );
+                            } else {
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::TOP),
+                                    |ui| {
                                         ui.label(text);
-                                    }
-                                },
-                            );
+                                    },
+                                );
+                            }
                         }
                     });
             }
