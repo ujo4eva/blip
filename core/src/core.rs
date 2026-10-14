@@ -290,8 +290,18 @@ async fn async_main(
 
     let local = tokio::task::LocalSet::new();
     let command_task = local.spawn_local(async move {
-        if let Err(e) = receive_loop(stream_manager, our_aci, stream_events).await {
-            tracing_like_error(&e);
+        loop {
+            match receive_loop(stream_manager.clone(), our_aci.clone(), stream_events.clone())
+                .await
+            {
+                Ok(()) => {
+                    tracing_like_error("message stream ended; reconnecting in 5s");
+                }
+                Err(e) => {
+                    tracing_like_error(&format!("receive error: {e}; reconnecting in 5s"));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     });
 
