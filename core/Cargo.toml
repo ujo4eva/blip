@@ -10,3 +10,8 @@ repository.workspace = true
 presage = { workspace = true }
 presage-store-sqlite = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+anyhow = "1"
+futures = "0.3"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
