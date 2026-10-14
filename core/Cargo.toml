@@ -10,6 +10,7 @@ repository.workspace = true
 presage = { workspace = true }
 presage-store-sqlite = { workspace = true }
 tokio = { workspace = true }
+futures = "0.3"
 
 [dev-dependencies]
 anyhow = "1"
