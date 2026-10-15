@@ -12,10 +12,8 @@ pub fn show(ui: &mut egui::Ui, status: &str) {
         ui.label(egui::RichText::new(status).weak());
         ui.add_space(12.0);
         ui.label(
-            egui::RichText::new(
-                "To link this device, run: cargo run -p blip-core --example link",
-            )
-            .weak(),
+            egui::RichText::new("To link this device, run: cargo run -p blip-core --example link")
+                .weak(),
         );
     });
 }

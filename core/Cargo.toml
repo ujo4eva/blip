@@ -14,5 +14,8 @@ futures = "0.3"
 
 [dev-dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

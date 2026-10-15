@@ -20,9 +20,10 @@ async fn main() -> Result<()> {
     let db_arg = db.to_string_lossy().into_owned();
     let passphrase = env::var("BLIP_PASSPHRASE").ok();
 
-    let store = SqliteStore::open_with_passphrase(&db_arg, passphrase.as_deref(), OnNewIdentity::Trust)
-        .await
-        .context("failed to open store")?;
+    let store =
+        SqliteStore::open_with_passphrase(&db_arg, passphrase.as_deref(), OnNewIdentity::Trust)
+            .await
+            .context("failed to open store")?;
 
     println!("starting device provisioning...");
 
@@ -44,7 +45,8 @@ async fn main() -> Result<()> {
                         .map_err(|e| anyhow!("provisioning link cancelled: {e}"))?;
                     let text = url.to_string();
                     let svg_path = data_dir().join("link-qr.svg");
-                    let code = qrcode::QrCode::new(text.as_bytes()).context("failed to encode QR")?;
+                    let code =
+                        qrcode::QrCode::new(text.as_bytes()).context("failed to encode QR")?;
                     let svg = code
                         .render::<qrcode::render::svg::Color>()
                         .min_dimensions(520, 520)
@@ -73,7 +75,10 @@ async fn main() -> Result<()> {
         .await?;
 
     println!("linked as a secondary device");
-    let whoami = result.whoami().await.map_err(|e| anyhow!("whoami: {e:?}"))?;
+    let whoami = result
+        .whoami()
+        .await
+        .map_err(|e| anyhow!("whoami: {e:?}"))?;
     println!("whoami: {whoami:?}");
     println!("store: {}", db.display());
     Ok(())

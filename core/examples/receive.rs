@@ -21,9 +21,10 @@ async fn main() -> Result<()> {
     let db_arg = db.to_string_lossy().into_owned();
     let passphrase = env::var("BLIP_PASSPHRASE").ok();
 
-    let store = SqliteStore::open_with_passphrase(&db_arg, passphrase.as_deref(), OnNewIdentity::Trust)
-        .await
-        .context("failed to open store")?;
+    let store =
+        SqliteStore::open_with_passphrase(&db_arg, passphrase.as_deref(), OnNewIdentity::Trust)
+            .await
+            .context("failed to open store")?;
     let mut manager = Manager::load_registered(store)
         .await
         .map_err(|e| anyhow!("not linked yet - run the link example first: {e:?}"))?;

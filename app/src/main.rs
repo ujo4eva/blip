@@ -1,9 +1,12 @@
 use std::sync::{mpsc, Arc, Mutex};
 
-use blip_core::{demo, Chat, Command, Event, Message, Thread};
+use blip_core::{demo, Command, Event, Message};
 use eframe::egui;
 
+mod bookkeeping;
 mod link_screen;
+
+use bookkeeping::{push_message, upsert_chat, ChatEntry};
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
@@ -29,13 +32,6 @@ enum Backend {
     },
     /// Not linked; waiting to start provisioning.
     Unlinked,
-}
-
-struct ChatEntry {
-    thread: Thread,
-    title: String,
-    is_group: bool,
-    messages: Vec<Message>,
 }
 
 struct BlipApp {
@@ -134,11 +130,11 @@ impl BlipApp {
             }
             Event::Chats(chats) => {
                 for chat in chats {
-                    self.upsert_chat(chat);
+                    upsert_chat(&mut self.chats, chat);
                 }
             }
             Event::Message(message) => {
-                self.push_message(message);
+                push_message(&mut self.chats, message);
             }
             Event::Synced => {
                 self.status = "synced".into();
@@ -150,46 +146,6 @@ impl BlipApp {
                 self.status = format!("link failed: {e}");
             }
             Event::QrCode { .. } | Event::Status { .. } => {}
-        }
-    }
-
-    fn upsert_chat(&mut self, chat: Chat) {
-        if self.chats.iter().any(|entry| entry.thread == chat.thread) {
-            return;
-        }
-        self.chats.push(ChatEntry {
-            thread: chat.thread,
-            title: chat.title,
-            is_group: chat.is_group,
-            messages: Vec::new(),
-        });
-    }
-
-    fn push_message(&mut self, message: Message) {
-        let idx = match self
-            .chats
-            .iter()
-            .position(|entry| entry.thread == message.thread)
-        {
-            Some(idx) => idx,
-            None => {
-                let title = match (&message.thread, &message.sender_name) {
-                    (Thread::NoteToSelf, _) => "Note to Self".to_string(),
-                    (_, Some(name)) => name.clone(),
-                    (thread, None) => thread.to_string(),
-                };
-                self.chats.push(ChatEntry {
-                    thread: message.thread.clone(),
-                    title,
-                    is_group: matches!(message.thread, Thread::Group(_)),
-                    messages: Vec::new(),
-                });
-                self.chats.len() - 1
-            }
-        };
-        let entry = &mut self.chats[idx];
-        if entry.messages.iter().all(|last| last.id != message.id) {
-            entry.messages.push(message);
         }
     }
 
@@ -241,11 +197,9 @@ impl eframe::App for BlipApp {
                 ui.label(egui::RichText::new(&self.status).weak());
             });
         });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            match self.backend {
-                Backend::Demo | Backend::Live { .. } => self.show_chats(ui),
-                Backend::Unlinked => link_screen::show(ui, &self.status),
-            }
+        egui::CentralPanel::default().show(ctx, |ui| match self.backend {
+            Backend::Demo | Backend::Live { .. } => self.show_chats(ui),
+            Backend::Unlinked => link_screen::show(ui, &self.status),
         });
     }
 }
@@ -309,9 +263,7 @@ impl BlipApp {
                                     |ui| {
                                         ui.label(
                                             egui::RichText::new(text)
-                                                .background_color(
-                                                    ui.visuals().faint_bg_color,
-                                                ),
+                                                .background_color(ui.visuals().faint_bg_color),
                                         );
                                     },
                                 );
