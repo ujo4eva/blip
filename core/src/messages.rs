@@ -53,6 +53,7 @@ pub fn message_from_content(
         sender_name,
         body,
         outgoing,
+        status: None,
         sent_at,
     })
 }

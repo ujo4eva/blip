@@ -38,13 +38,35 @@ pub struct Message {
     pub sender_name: Option<String>,
     pub body: String,
     pub outgoing: bool,
+    /// Delivery state for outgoing messages; `None` for inbound ones and for
+    /// outgoing messages we have not confirmed yet.
+    pub status: Option<MessageStatus>,
     pub sent_at: u64,
 }
 
 /// A message status indicator for outgoing messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MessageStatus {
     Sent,
     Delivered,
     Read,
+}
+
+impl MessageStatus {
+    /// Glyph shown next to an outgoing message. `Delivered` and `Read` share
+    /// a glyph; the UI tells them apart by colour, the way Signal does.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            MessageStatus::Sent => "✓",
+            MessageStatus::Delivered => "✓✓",
+            MessageStatus::Read => "✓✓",
+        }
+    }
+
+    /// Keep the furthest state reached: receipts can arrive out of order (a
+    /// read receipt from another of our devices before the peer's delivery
+    /// receipt), and a message must never appear to go backwards.
+    pub fn merge(self, other: MessageStatus) -> MessageStatus {
+        self.max(other)
+    }
 }

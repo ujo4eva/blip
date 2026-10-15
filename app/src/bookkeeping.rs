@@ -8,7 +8,7 @@
 //!   - a message for an unknown thread created a chat with a `contact:…`
 //!     title instead of the sender's name
 
-use blip_core::{Chat, Message, Thread};
+use blip_core::{Chat, Message, MessageStatus, Thread};
 
 /// One row in the sidebar, plus the messages it holds.
 pub struct ChatEntry {
@@ -69,6 +69,41 @@ pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) {
     }
 }
 
+/// Apply a delivery/read status to one of our outgoing messages.
+///
+/// Receipts can arrive out of order (a read receipt from another of our
+/// devices before the peer's delivery receipt), so status only ever moves
+/// forward. Unknown message ids are ignored: a receipt may refer to a message
+/// that is not in the open transcript.
+pub fn set_status(chats: &mut [ChatEntry], thread: &Thread, message_id: u64, status: MessageStatus) {
+    let Some(entry) = chats.iter_mut().find(|entry| &entry.thread == thread) else {
+        return;
+    };
+    let Some(message) = entry.messages.iter_mut().find(|m| m.id == message_id) else {
+        return;
+    };
+    message.status = Some(match message.status {
+        Some(current) => current.merge(status),
+        None => status,
+    });
+}
+
+/// The newest message id in a thread that still needs a read receipt.
+///
+/// Returns `None` when there is nothing new to acknowledge, so the UI does not
+/// ask the core to send a receipt for a message already acknowledged.
+pub fn unread_message_id(chats: &[ChatEntry], thread: &Thread, last_read: Option<u64>) -> Option<u64> {
+    let entry = chats.iter().find(|entry| &entry.thread == thread)?;
+    entry
+        .messages
+        .iter()
+        // Only their messages need a receipt from us.
+        .filter(|message| !message.outgoing)
+        .map(|message| message.id)
+        .filter(|id| last_read.is_none_or(|last| *id > last))
+        .max()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +126,7 @@ mod tests {
             sender_name: sender.map(|s| format!("{s} name")),
             body: body.to_string(),
             outgoing: sender.is_none(),
+            status: None,
             sent_at: id,
         }
     }
@@ -198,5 +234,105 @@ mod tests {
 
         assert_eq!(chats.len(), 1, "no duplicate chat row");
         assert_eq!(chats[0].messages.len(), 1);
+    }
+
+    fn outgoing_message(id: u64, status: Option<MessageStatus>) -> Message {
+        Message {
+            thread: Thread::Contact(ACI.into()),
+            id,
+            sender_aci: None,
+            sender_name: None,
+            body: format!("mine {id}"),
+            outgoing: true,
+            status,
+            sent_at: id,
+        }
+    }
+
+    fn chat_with(messages: Vec<Message>) -> Vec<ChatEntry> {
+        vec![ChatEntry {
+            thread: Thread::Contact(ACI.into()),
+            title: "Peer".into(),
+            is_group: false,
+            messages,
+        }]
+    }
+
+    #[test]
+    fn a_receipt_moves_the_message_forward() {
+        let mut chats = chat_with(vec![outgoing_message(1, Some(MessageStatus::Sent))]);
+        let thread = Thread::Contact(ACI.into());
+
+        set_status(&mut chats, &thread, 1, MessageStatus::Delivered);
+        assert_eq!(chats[0].messages[0].status, Some(MessageStatus::Delivered));
+
+        set_status(&mut chats, &thread, 1, MessageStatus::Read);
+        assert_eq!(chats[0].messages[0].status, Some(MessageStatus::Read));
+    }
+
+    /// Bug class: a late delivery receipt must not un-read a message.
+    #[test]
+    fn status_never_goes_backwards() {
+        let mut chats = chat_with(vec![outgoing_message(1, Some(MessageStatus::Read))]);
+        let thread = Thread::Contact(ACI.into());
+
+        set_status(&mut chats, &thread, 1, MessageStatus::Delivered);
+        assert_eq!(chats[0].messages[0].status, Some(MessageStatus::Read));
+    }
+
+    #[test]
+    fn a_receipt_for_an_unknown_message_is_ignored() {
+        let mut chats = chat_with(vec![outgoing_message(1, Some(MessageStatus::Sent))]);
+
+        // Unknown message id.
+        set_status(
+            &mut chats,
+            &Thread::Contact(ACI.into()),
+            999,
+            MessageStatus::Read,
+        );
+        // Unknown thread.
+        set_status(
+            &mut chats,
+            &Thread::Contact("someone-else".into()),
+            1,
+            MessageStatus::Read,
+        );
+        assert_eq!(chats[0].messages[0].status, Some(MessageStatus::Sent));
+    }
+
+    #[test]
+    fn a_message_with_no_status_yet_takes_the_first_receipt() {
+        let mut chats = chat_with(vec![outgoing_message(1, None)]);
+        set_status(
+            &mut chats,
+            &Thread::Contact(ACI.into()),
+            1,
+            MessageStatus::Delivered,
+        );
+        assert_eq!(
+            chats[0].messages[0].status,
+            Some(MessageStatus::Delivered)
+        );
+    }
+
+    #[test]
+    fn the_newest_inbound_message_is_the_one_to_acknowledge() {
+        let thread = Thread::Contact(ACI.into());
+        let mut chats = chat_with(vec![
+            message(thread.clone(), 1, "one", Some(ACI)),
+            message(thread.clone(), 5, "five", Some(ACI)),
+            outgoing_message(9, Some(MessageStatus::Sent)),
+            message(thread.clone(), 7, "seven", Some(ACI)),
+        ]);
+
+        assert_eq!(unread_message_id(&chats, &thread, None), Some(7));
+        assert_eq!(unread_message_id(&chats, &thread, Some(7)), None);
+        assert_eq!(unread_message_id(&chats, &thread, Some(5)), Some(7));
+        assert_eq!(
+            unread_message_id(&chats, &Thread::NoteToSelf, None),
+            None,
+            "an unknown thread has nothing to acknowledge"
+        );
     }
 }

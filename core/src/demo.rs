@@ -1,4 +1,4 @@
-use crate::model::{Chat, Message, Thread};
+use crate::model::{Chat, Message, MessageStatus, Thread};
 
 pub fn sample_chats() -> Vec<Chat> {
     vec![
@@ -26,6 +26,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             Message {
                 thread: thread.clone(),
                 id: 1,
+                status: Some(MessageStatus::Read),
                 sender_aci: None,
                 sender_name: None,
                 body: "Bless the Lord o my soul".into(),
@@ -35,6 +36,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             Message {
                 thread: thread.clone(),
                 id: 2,
+                status: Some(MessageStatus::Delivered),
                 sender_aci: None,
                 sender_name: None,
                 body: "O my soul\nWorship His Holy Name".into(),
@@ -46,6 +48,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             Message {
                 thread: thread.clone(),
                 id: 10,
+                status: None,
                 sender_aci: Some("ada".into()),
                 sender_name: Some("Ada".into()),
                 body: "The engine weaves algebraic patterns.".into(),
@@ -55,6 +58,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             Message {
                 thread: thread.clone(),
                 id: 11,
+                status: Some(MessageStatus::Delivered),
                 sender_aci: None,
                 sender_name: None,
                 body: "Just like the Jacquard loom weaves flowers and leaves.".into(),
@@ -66,6 +70,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             Message {
                 thread: thread.clone(),
                 id: 20,
+                status: None,
                 sender_aci: Some("charles".into()),
                 sender_name: Some("Charles".into()),
                 body: "Meeting at 6 to discuss the punch cards?".into(),
@@ -75,6 +80,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             Message {
                 thread: thread.clone(),
                 id: 21,
+                status: Some(MessageStatus::Delivered),
                 sender_aci: None,
                 sender_name: None,
                 body: "I'll bring the diagrams.".into(),

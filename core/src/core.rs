@@ -1,12 +1,12 @@
 use std::{env, fmt, fs, path::PathBuf, sync::mpsc, time::Duration};
 
 use presage::libsignal_service::configuration::SignalServers;
-use presage::libsignal_service::content::GroupContextV2;
+use presage::libsignal_service::content::{ContentBody, GroupContextV2, ReceiptMessage};
 use presage::libsignal_service::protocol::ServiceId;
 use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
-use presage::proto::DataMessage;
+use presage::proto::{receipt_message, DataMessage};
 use presage::store::{ContentsStore, Thread as PresageThread};
 use presage::Manager;
 use presage_store_sqlite::SqliteStore;
@@ -15,7 +15,8 @@ use crate::commands::Command;
 use crate::events::Event;
 use crate::messages::message_from_content;
 use crate::model::{Chat, Message, Thread};
-use crate::store::{from_thread, sent_message, stored_contents};
+use crate::receipts::receipt_statuses;
+use crate::store::{from_thread, last_inbound_message_id, sent_message, stored_contents};
 use crate::stream::run_stream_loop;
 
 /// Snapshot of all known chats: Note to Self, synced contacts, cached groups.
@@ -92,6 +93,25 @@ async fn open_store() -> Result<SqliteStore, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Milliseconds since the epoch: the unit every Signal timestamp uses.
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time went backwards")
+        .as_millis() as u64
+}
+
+/// The content body of a read receipt acknowledging `message_id`.
+///
+/// Pure, so the wire shape is pinned by a test instead of only being
+/// discoverable by sending to a real phone.
+pub fn read_receipt_body(message_id: u64) -> ContentBody {
+    ContentBody::ReceiptMessage(ReceiptMessage {
+        r#type: Some(receipt_message::Type::Read as i32),
+        timestamp: vec![message_id],
+    })
+}
+
 struct Session {
     manager: Manager<SqliteStore, Registered>,
     our_aci: String,
@@ -127,12 +147,34 @@ impl Session {
         None
     }
 
+    /// Tell the peer we read up to `message_id` in a thread.
+    ///
+    /// presage has no read-receipt helper, but a receipt is just another
+    /// content body: a `ReceiptMessage` of type Read whose repeated
+    /// `timestamp` field lists the messages being acknowledged (the protocol
+    /// field name is historical). Regression-tested via
+    /// `read_receipt_body` in `tests/receipts.rs`.
+    async fn mark_read(&mut self, thread: &Thread, message_id: u64) -> Result<(), String> {
+        match from_thread(thread, &self.our_aci) {
+            Ok(PresageThread::Contact(id)) => {
+                let timestamp = now_millis();
+                self.manager
+                    .send_message(id, read_receipt_body(message_id), timestamp)
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(())
+            }
+            // Signal does not send read receipts for groups.
+            Ok(PresageThread::Group(_)) => {
+                Err("read receipts are only sent for 1:1 threads".into())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Send a text message; returns the message timestamp on success.
     async fn send_text(&mut self, thread: &Thread, body: &str) -> Result<u64, String> {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_millis() as u64;
+        let timestamp = now_millis();
 
         let mut message = DataMessage {
             body: Some(body.to_string()),
@@ -235,7 +277,7 @@ async fn async_main(
             stored_contents(session.manager.store(), &chat.thread, &session.our_aci).await
         {
             for content in contents {
-                if let Some(event) =
+                for event in
                     normalize(&content, &session.our_aci, session.manager.store()).await
                 {
                     let _ = event_tx.send(event);
@@ -275,7 +317,7 @@ async fn async_main(
                         }
                         Received::Contacts => {}
                         Received::Content(ref content) => {
-                            if let Some(event) = normalize(content, &our_aci, &store).await {
+                            for event in normalize(content, &our_aci, &store).await {
                                 let _ = event_tx.send(event);
                             }
                         }
@@ -314,7 +356,19 @@ async fn async_main(
                         let _ = event_tx
                             .send(Event::Error("already linked - unlink first".to_string()));
                     }
-                    Command::MarkRead { .. } => {}       // M3
+                    Command::MarkRead { thread } => {
+                        let store = session.manager.store();
+                        match last_inbound_message_id(store, &thread, &session.our_aci).await {
+                            // Nothing new to acknowledge: stay quiet rather
+                            // than send a receipt for a message we never saw.
+                            None => {}
+                            Some(message_id) => {
+                                if let Err(e) = session.mark_read(&thread, message_id).await {
+                                    let _ = event_tx.send(Event::Error(format!("mark read: {e}")));
+                                }
+                            }
+                        }
+                    }
                     Command::SendReaction { .. } => {}   // M5
                     Command::SendAttachment { .. } => {} // M4
                     Command::ShutDown => break,
@@ -339,12 +393,24 @@ fn tracing_like_error(message: &str) {
     eprintln!("blip-core error: {message}");
 }
 
-/// Convert one presage Content into a blip event, if it carries a text message.
+/// Convert one presage `Content` into UI events.
+///
+/// A text message yields one [`Event::Message`]; a receipt yields one
+/// [`Event::Status`] per message it acknowledges; anything else yields none.
 async fn normalize<S: ContentsStore>(
     content: &presage::libsignal_service::content::Content,
     our_aci: &str,
     store: &S,
-) -> Option<Event> {
+) -> Vec<Event> {
+    let mut events: Vec<Event> = receipt_statuses(content, our_aci)
+        .into_iter()
+        .map(|update| Event::Status {
+            thread: update.thread,
+            message_id: update.message_id,
+            status: update.status,
+        })
+        .collect();
+
     let sender_aci = content.metadata.sender.service_id_string();
     let outgoing = sender_aci == our_aci;
     let sender_name = if outgoing {
@@ -352,7 +418,10 @@ async fn normalize<S: ContentsStore>(
     } else {
         contact_name(&sender_aci, store).await
     };
-    message_from_content(content, our_aci, sender_name).map(Event::Message)
+    if let Some(message) = message_from_content(content, our_aci, sender_name) {
+        events.push(Event::Message(message));
+    }
+    events
 }
 
 async fn contact_name<S: ContentsStore>(aci: &str, store: &S) -> Option<String> {

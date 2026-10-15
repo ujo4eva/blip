@@ -2,7 +2,7 @@
 
 An unofficial, native [Signal](https://signal.org) messenger client for Linux, macOS, and Windows — written in Rust with [egui](https://github.com/emilk/egui), linking to your phone as a companion device (the same role Signal Desktop plays). No browser engine.
 
-> **Status:** early scaffold. Linking, messaging, and attachments land over the coming milestones; see the roadmap below.
+> **Status:** working end to end on a linked device: linking, live messaging in both directions, history, and delivery/read receipts. Attachments and reactions are next; see the roadmap below.
 
 **blip is not affiliated with, endorsed by, or connected to Signal Messenger, LLC.** It deliberately uses its own name, logo, and trade dress.
 
@@ -12,7 +12,19 @@ Prerequisites: Rust (pinned via `rust-toolchain.toml`), `protoc`, `cmake`, `perl
 
 ```
 cargo run -p blip -- --demo    # offline sample chats, no Signal connection
-cargo run -p blip              # (once implemented) link as a companion device
+cargo run -p blip              # linked device: link, then chat
+```
+
+Linking is a separate step (it prints a QR code URL to scan):
+
+```
+cargo run -p blip-core --example link
+```
+
+Tests (unit + regression suite, no network or linked account required):
+
+```
+cargo test --workspace
 ```
 
 ## Architecture
@@ -29,17 +41,24 @@ cargo run -p blip              # (once implemented) link as a companion device
 
 ## Roadmap
 
-- [ ] M0 — dependency spike: presage builds and links a device
-- [ ] M1 — core `Event`/`Command` API + local message cache
-- [ ] M2 — read path UI (chat list, history, live inbound)
-- [ ] M3 — send path + receipts
+- [x] M0 — dependency spike: presage builds and links a device
+- [x] M1 — core `Event`/`Command` API + local message cache
+- [x] M2 — read path UI (chat list, history, live inbound)
+- [x] M3 — send path + delivery/read receipts
 - [ ] M4 — attachments
 - [ ] M5 — reactions + groups
 - [ ] M6 — hardening, notifications, packaging
 
+Read markers synced *from* the phone are not available: the underlying
+libsignal-service build has no sync-message read variant, so a chat read on
+the phone does not tick our bubbles (and vice versa). Receipts sent by the
+peer still do.
+
 ### Known limitations (planned)
 
 Freshly linked devices start with empty history — backfill requires Signal's message-backups protocol, which is not implemented in the underlying libraries yet. Groups appear as they receive traffic.
+
+Delivery/read receipts are 1:1 only (Signal does not send them for groups).
 
 ## License
 

@@ -3,15 +3,16 @@
 //!
 //! These are extracted from the core thread so they can be tested against a
 //! real `SqliteStore` without a registered session (see `tests/store_roundtrip.rs`).
-//! The chat-list snapshot lives in [`crate::store_list`].
+//! The chat-list snapshot lives in [`chat_list`].
 
 use presage::libsignal_service::content::Content;
+use presage::libsignal_service::ServiceIdExt;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::store::{ContentExt, ContentsStore, Thread as PresageThread};
 
 pub use crate::core::chat_list;
 pub use crate::messages::content_body;
-use crate::model::{Message, Thread};
+use crate::model::{Message, MessageStatus, Thread};
 
 /// Errors from mapping a [`Thread`] back to presage's representation.
 #[derive(Debug, PartialEq, Eq)]
@@ -96,6 +97,28 @@ pub async fn stored_contents<S: ContentsStore>(
     Some(contents)
 }
 
+/// The newest message in a thread that *they* sent us — the one a read
+/// receipt must refer to.
+///
+/// A read receipt acknowledges one message id, and Signal clients acknowledge
+/// the last one they displayed. Returns `None` when there is nothing to
+/// acknowledge (we last spoke, or the thread is empty), so the UI does not
+/// send a pointless receipt.
+pub async fn last_inbound_message_id<S: ContentsStore>(
+    store: &S,
+    thread: &Thread,
+    our_aci: &str,
+) -> Option<u64> {
+    let contents = stored_contents(store, thread, our_aci).await?;
+    contents
+        .iter()
+        // Our own sends are stored with our ACI as sender (and mirrored to
+        // self as a sync message), so anything else came from them.
+        .filter(|content| content.metadata.sender.service_id_string() != our_aci)
+        .map(|content| content.timestamp())
+        .max()
+}
+
 /// Look up a message we just sent by its timestamp.
 ///
 /// The timestamp is deterministic (computed before sending), which replaces
@@ -120,6 +143,7 @@ pub async fn sent_message<S: ContentsStore>(
         sender_name: None,
         body,
         outgoing: true,
+        status: Some(MessageStatus::Sent),
         sent_at,
     })
 }

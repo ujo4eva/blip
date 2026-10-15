@@ -1,12 +1,15 @@
-use std::sync::{mpsc, Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{mpsc, Arc, Mutex},
+};
 
-use blip_core::{demo, Command, Event, Message};
+use blip_core::{demo, Command, Event, Message, MessageStatus, Thread};
 use eframe::egui;
 
 mod bookkeeping;
 mod link_screen;
 
-use bookkeeping::{push_message, upsert_chat, ChatEntry};
+use bookkeeping::{push_message, set_status, unread_message_id, upsert_chat, ChatEntry};
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
@@ -42,6 +45,9 @@ struct BlipApp {
     status: String,
     /// Events received from the core thread since the last frame.
     inbox: Arc<Mutex<mpsc::Receiver<Event>>>,
+    /// Newest inbound message per thread we have already acknowledged, so we
+    /// send one read receipt per new message and not one per frame.
+    last_read: HashMap<Thread, u64>,
 }
 
 impl BlipApp {
@@ -67,6 +73,7 @@ impl BlipApp {
                 draft: String::new(),
                 status: "demo mode".into(),
                 inbox: Arc::new(Mutex::new(rx)),
+                last_read: HashMap::new(),
             };
         }
 
@@ -79,6 +86,7 @@ impl BlipApp {
             draft: String::new(),
             status: "not linked".into(),
             inbox: inbox.clone(),
+            last_read: HashMap::new(),
         };
         app.connect(cc.egui_ctx.clone(), tx);
         app
@@ -134,7 +142,19 @@ impl BlipApp {
                 }
             }
             Event::Message(message) => {
+                let thread = message.thread.clone();
                 push_message(&mut self.chats, message);
+                // A new message in the open chat is read by definition.
+                if self.selected_thread() == Some(&thread) {
+                    self.mark_read(&thread);
+                }
+            }
+            Event::Status {
+                thread,
+                message_id,
+                status,
+            } => {
+                set_status(&mut self.chats, &thread, message_id, status);
             }
             Event::Synced => {
                 self.status = "synced".into();
@@ -171,6 +191,7 @@ impl BlipApp {
                     sender_name: None,
                     body,
                     outgoing: true,
+                    status: Some(MessageStatus::Sent),
                     sent_at: 0,
                 };
                 if let Some(entry) = self.chats.get_mut(idx) {
@@ -183,6 +204,35 @@ impl BlipApp {
             Backend::Unlinked => {}
         }
         self.draft.clear();
+    }
+
+    /// The thread currently on screen, if any.
+    fn selected_thread(&self) -> Option<&Thread> {
+        let idx = self.selected?;
+        self.chats.get(idx).map(|entry| &entry.thread)
+    }
+
+    /// Acknowledge everything new in a thread, once.
+    ///
+    /// The core decides which message the receipt refers to (the newest one
+    /// they sent us); we only track what has already been acknowledged so we
+    /// do not re-send a receipt on every frame.
+    fn mark_read(&mut self, thread: &Thread) {
+        // Signal has no read receipts for groups; asking anyway would surface
+        // an error every time a group message arrives.
+        if matches!(thread, Thread::Group(_)) {
+            return;
+        }
+        let last = self.last_read.get(thread).copied();
+        let Some(message_id) = unread_message_id(&self.chats, thread, last) else {
+            return;
+        };
+        self.last_read.insert(thread.clone(), message_id);
+        if let Backend::Live { commands } = &self.backend {
+            let _ = commands.send(Command::MarkRead {
+                thread: thread.clone(),
+            });
+        }
     }
 }
 
@@ -206,6 +256,9 @@ impl eframe::App for BlipApp {
 
 impl BlipApp {
     fn show_chats(&mut self, ui: &mut egui::Ui) {
+        // The click is collected here and applied afterwards: the loop below
+        // borrows `self.chats` while `mark_read` needs all of `self`.
+        let mut clicked: Option<usize> = None;
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 egui::Vec2::new(220.0, ui.available_height()),
@@ -219,7 +272,7 @@ impl BlipApp {
                             chat.title.clone()
                         };
                         if ui.selectable_label(is_selected, label).clicked() {
-                            self.selected = Some(idx);
+                            clicked = Some(idx);
                         }
                     }
                 },
@@ -227,6 +280,11 @@ impl BlipApp {
             ui.separator();
             self.show_thread(ui);
         });
+        if let Some(idx) = clicked {
+            self.selected = Some(idx);
+            let thread = self.chats[idx].thread.clone();
+            self.mark_read(&thread);
+        }
     }
 
     fn show_thread(&mut self, ui: &mut egui::Ui) {
@@ -240,31 +298,37 @@ impl BlipApp {
             }
             ui.separator();
             if let Some(chat) = self.chats.get(idx) {
-                let rows: Vec<(bool, String)> = chat
+                let rows: Vec<(bool, String, Option<MessageStatus>)> = chat
                     .messages
                     .iter()
                     .map(|m| {
-                        (
-                            m.outgoing,
-                            match &m.sender_name {
-                                Some(name) => format!("{name}: {}", m.body),
-                                None => m.body.clone(),
-                            },
-                        )
+                        let body = match &m.sender_name {
+                            Some(name) => format!("{name}: {}", m.body),
+                            None => m.body.clone(),
+                        };
+                        // Receipts only apply to our own sends.
+                        let status = m.status.filter(|_| m.outgoing);
+                        let text = match status {
+                            Some(status) => format!("{body} {}", status.glyph()),
+                            None => body,
+                        };
+                        (m.outgoing, text, status)
                     })
                     .collect();
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for (outgoing, text) in rows {
+                        for (outgoing, text, status) in rows {
                             if outgoing {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::TOP),
                                     |ui| {
-                                        ui.label(
-                                            egui::RichText::new(text)
-                                                .background_color(ui.visuals().faint_bg_color),
-                                        );
+                                        let mut label = egui::RichText::new(text)
+                                            .background_color(ui.visuals().faint_bg_color);
+                                        if status == Some(MessageStatus::Read) {
+                                            label = label.color(egui::Color32::LIGHT_BLUE);
+                                        }
+                                        ui.label(label);
                                     },
                                 );
                             } else {

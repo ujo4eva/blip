@@ -9,7 +9,7 @@
 
 use chrono::TimeZone;
 use presage::libsignal_service::content::{
-    Content, ContentBody, DataMessage, Metadata, SyncMessage,
+    Content, ContentBody, DataMessage, Metadata, ReceiptMessage, SyncMessage,
 };
 use presage::libsignal_service::protocol::{DeviceId, ServiceId};
 use presage::model::identity::OnNewIdentity;
@@ -92,6 +92,17 @@ pub fn typing(sender: &str, destination: &str, ts: u64) -> Content {
     Content {
         metadata: metadata(sender, destination, ts),
         body: ContentBody::TypingMessage(Default::default()),
+    }
+}
+
+/// A delivery/read receipt from `sender` referring to `ids`.
+pub fn receipt(sender: &str, typ: i32, ids: &[u64]) -> Content {
+    Content {
+        metadata: metadata(sender, OUR_ACI, 1_700_000_000_000),
+        body: ContentBody::ReceiptMessage(ReceiptMessage {
+            r#type: Some(typ),
+            timestamp: ids.to_vec(),
+        }),
     }
 }
 
