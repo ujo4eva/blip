@@ -18,10 +18,8 @@ use common::{data_message, presage_thread, receipt, sync_sent, TempStore, OUR_AC
 
 #[test]
 fn a_read_receipt_body_acknowledges_exactly_one_message() {
-    let ContentBody::ReceiptMessage(ReceiptMessage {
-        r#type,
-        timestamp,
-    }) = read_receipt_body(1_700_000_000_000)
+    let ContentBody::ReceiptMessage(ReceiptMessage { r#type, timestamp }) =
+        read_receipt_body(1_700_000_000_000)
     else {
         panic!("a read receipt is a ReceiptMessage");
     };
@@ -68,12 +66,8 @@ fn a_receipt_from_our_own_device_lands_on_note_to_self() {
 
 #[test]
 fn ordinary_messages_carry_no_status() {
-    assert!(
-        receipt_statuses(&data_message(PEER_ACI, OUR_ACI, 1, "hi"), OUR_ACI).is_empty()
-    );
-    assert!(
-        receipt_statuses(&sync_sent(OUR_ACI, 2, "mine"), OUR_ACI).is_empty()
-    );
+    assert!(receipt_statuses(&data_message(PEER_ACI, OUR_ACI, 1, "hi"), OUR_ACI).is_empty());
+    assert!(receipt_statuses(&sync_sent(OUR_ACI, 2, "mine"), OUR_ACI).is_empty());
 }
 
 /// The id a read receipt must refer to: the newest message *they* sent us.
@@ -89,10 +83,7 @@ async fn the_newest_inbound_message_is_the_one_we_acknowledge() {
         .await
         .expect("save");
     store
-        .save_message(
-            &thread,
-            sync_sent(OUR_ACI, 200, "we replied in between"),
-        )
+        .save_message(&thread, sync_sent(OUR_ACI, 200, "we replied in between"))
         .await
         .expect("save");
     store
@@ -101,7 +92,10 @@ async fn the_newest_inbound_message_is_the_one_we_acknowledge() {
         .expect("save");
 
     // Our own send is skipped even though it is newer than the first message.
-    assert_eq!(last_inbound_message_id(store, &ui_thread, OUR_ACI).await, Some(300));
+    assert_eq!(
+        last_inbound_message_id(store, &ui_thread, OUR_ACI).await,
+        Some(300)
+    );
 }
 
 /// A thread where we spoke last has nothing to acknowledge: no receipt.
@@ -113,10 +107,7 @@ async fn nothing_to_acknowledge_when_we_spoke_last() {
     let ui_thread = Thread::Contact(PEER_ACI.into());
 
     store
-        .save_message(
-            &thread,
-            data_message(PEER_ACI, OUR_ACI, 100, "hello"),
-        )
+        .save_message(&thread, data_message(PEER_ACI, OUR_ACI, 100, "hello"))
         .await
         .expect("save");
     store
@@ -140,8 +131,7 @@ async fn nothing_to_acknowledge_when_we_spoke_last() {
         .await
         .expect("save");
     assert_eq!(
-        last_inbound_message_id(&only_ours.store, &Thread::NoteToSelf, OUR_ACI)
-            .await,
+        last_inbound_message_id(&only_ours.store, &Thread::NoteToSelf, OUR_ACI).await,
         None
     );
 }

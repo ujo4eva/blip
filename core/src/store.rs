@@ -6,7 +6,6 @@
 //! The chat-list snapshot lives in [`chat_list`].
 
 use presage::libsignal_service::content::Content;
-use presage::libsignal_service::ServiceIdExt;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::store::{ContentExt, ContentsStore, Thread as PresageThread};
 

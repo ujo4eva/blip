@@ -277,9 +277,7 @@ async fn async_main(
             stored_contents(session.manager.store(), &chat.thread, &session.our_aci).await
         {
             for content in contents {
-                for event in
-                    normalize(&content, &session.our_aci, session.manager.store()).await
-                {
+                for event in normalize(&content, &session.our_aci, session.manager.store()).await {
                     let _ = event_tx.send(event);
                 }
             }

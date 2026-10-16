@@ -35,14 +35,10 @@ pub fn status_of(typ: i32) -> Option<MessageStatus> {
 
 /// The status updates a received `Content` carries, if it is a receipt.
 pub fn receipt_statuses(content: &Content, our_aci: &str) -> Vec<StatusUpdate> {
-    let ContentBody::ReceiptMessage(ReceiptMessage {
-        r#type,
-        timestamp,
-    }) = &content.body
-    else {
+    let ContentBody::ReceiptMessage(ReceiptMessage { r#type, timestamp }) = &content.body else {
         return Vec::new();
     };
-    let Some(status) = r#type.and_then(|typ| status_of(*typ)) else {
+    let Some(status) = r#type.and_then(status_of) else {
         return Vec::new();
     };
     // A receipt refers to messages *we* sent, so it belongs to the thread of
@@ -94,7 +90,10 @@ mod tests {
     fn read_and_viewed_receipts_both_mean_read() {
         assert_eq!(status_of(Type::Read as i32), Some(MessageStatus::Read));
         assert_eq!(status_of(Type::Viewed as i32), Some(MessageStatus::Read));
-        assert_eq!(status_of(Type::Delivery as i32), Some(MessageStatus::Delivered));
+        assert_eq!(
+            status_of(Type::Delivery as i32),
+            Some(MessageStatus::Delivered)
+        );
         assert_eq!(status_of(99), None, "unknown receipt types are ignored");
         assert_eq!(status_of(-1), None);
     }

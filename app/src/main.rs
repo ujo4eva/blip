@@ -165,7 +165,7 @@ impl BlipApp {
             Event::LinkFailed(e) => {
                 self.status = format!("link failed: {e}");
             }
-            Event::QrCode { .. } | Event::Status { .. } => {}
+            Event::QrCode { .. } => {}
         }
     }
 

@@ -75,7 +75,12 @@ pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) {
 /// devices before the peer's delivery receipt), so status only ever moves
 /// forward. Unknown message ids are ignored: a receipt may refer to a message
 /// that is not in the open transcript.
-pub fn set_status(chats: &mut [ChatEntry], thread: &Thread, message_id: u64, status: MessageStatus) {
+pub fn set_status(
+    chats: &mut [ChatEntry],
+    thread: &Thread,
+    message_id: u64,
+    status: MessageStatus,
+) {
     let Some(entry) = chats.iter_mut().find(|entry| &entry.thread == thread) else {
         return;
     };
@@ -92,7 +97,11 @@ pub fn set_status(chats: &mut [ChatEntry], thread: &Thread, message_id: u64, sta
 ///
 /// Returns `None` when there is nothing new to acknowledge, so the UI does not
 /// ask the core to send a receipt for a message already acknowledged.
-pub fn unread_message_id(chats: &[ChatEntry], thread: &Thread, last_read: Option<u64>) -> Option<u64> {
+pub fn unread_message_id(
+    chats: &[ChatEntry],
+    thread: &Thread,
+    last_read: Option<u64>,
+) -> Option<u64> {
     let entry = chats.iter().find(|entry| &entry.thread == thread)?;
     entry
         .messages
@@ -310,16 +319,13 @@ mod tests {
             1,
             MessageStatus::Delivered,
         );
-        assert_eq!(
-            chats[0].messages[0].status,
-            Some(MessageStatus::Delivered)
-        );
+        assert_eq!(chats[0].messages[0].status, Some(MessageStatus::Delivered));
     }
 
     #[test]
     fn the_newest_inbound_message_is_the_one_to_acknowledge() {
         let thread = Thread::Contact(ACI.into());
-        let mut chats = chat_with(vec![
+        let chats = chat_with(vec![
             message(thread.clone(), 1, "one", Some(ACI)),
             message(thread.clone(), 5, "five", Some(ACI)),
             outgoing_message(9, Some(MessageStatus::Sent)),
