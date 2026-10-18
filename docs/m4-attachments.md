@@ -1,0 +1,282 @@
+# M4 — Attachments
+
+- **Status:** proposed (not yet implemented)
+- **Depends on:** [ADR 0001](adr/0001-core-app-boundary.md)
+- **Milestone:** M4 on the README roadmap
+
+## Goal
+
+Send an image or file to a 1:1 or group thread, and receive one — with the
+attachment visible in the transcript, its bytes downloadable on demand, and
+the caption rendering the way Signal does.
+
+## Non-goals for M4
+
+Explicitly **not** in this milestone, so the scope is falsifiable:
+
+- Voice notes (needs `AttachmentPointerFlags::VoiceMessage` handling and a
+  recorder/player)
+- GIF, borderless, and view-once rendering (`Gif`, `Borderless`, `is_view_once`)
+- Stickers, polls, quotes, and the other `DataMessage` oneofs we do not model
+- Automatic download on receive (see Decision 4)
+- Multiple attachments per message (one per message for M4)
+- Opening/saving an attachment in an external application
+- Cache eviction and disk quotas
+- M5 reactions, which reuse the same `Command`/`Event` plumbing
+
+## Current state
+
+The plumbing is already stubbed; the substance is missing.
+
+- `Command::SendAttachment { thread, path: PathBuf, caption: Option<String> }`
+  exists (`core/src/commands.rs:17`) and is matched as a **no-op** at
+  `core/src/core.rs:371`, commented `// M4`.
+- `model::Message` has only `body: String`. There is nowhere to put an
+  attachment.
+- `messages::content_body` returns `Some(body)` for `DataMessage` and
+  `Some(sent.body)` for a mirrored `SynchronizeMessage::Sent`, and `None`
+  for everything else — **including attachment messages**, whose `body` is
+  empty or absent.
+- `messages::message_from_content` drops anything whose body is empty
+  (`if body.is_empty() { return None }`). So today an inbound photo is not
+  merely un-rendered: it is **invisible**, and an outbound one never echoes
+  into the UI at all.
+
+That last point is the crux. M4 is mostly a model problem, not a network one.
+
+## What presage gives us
+
+Verified by reading the pinned dependency
+(`presage` rev `32ffc65`, `libsignal-service` rev `fb92b13`):
+
+**Upload** — `Manager::upload_attachment`:
+
+```rust
+pub async fn upload_attachment(
+    &self,
+    spec: AttachmentSpec,
+    contents: Vec<u8>,           // whole file, in memory, by value
+) -> Result<Result<AttachmentPointer, AttachmentUploadError>, Error<S::Error>>
+```
+
+The double `Result` is deliberate: the outer error is a protocol/session
+failure, the inner is a per-attachment CDN failure.
+
+`AttachmentSpec` (`libsignal_service::sender`):
+
+| field | type | notes |
+| --- | --- | --- |
+| `content_type` | `String` | required; MIME type |
+| `length` | `usize` | plaintext length |
+| `file_name` | `Option<String>` | |
+| `preview` | `Option<Vec<u8>>` | unused by the uploader |
+| `voice_note` / `borderless` | `Option<bool>` | set the corresponding flags |
+| `width` / `height` | `Option<u32>` | pixel dimensions for images |
+| `caption` | `Option<String>` | |
+| `blur_hash` | `Option<String>` | |
+
+The uploader generates its own AES key and IV, **pads to Signal's exponential
+bracketing length** (`max(541, floor(1.05^ceil(log(len)/log(1.05))))`, roughly
++7 % at 100 MB), encrypts in place, uploads, and returns an `AttachmentPointer`
+carrying `key`, `size`, `digest`, `content_type`, `file_name`, `flags`,
+`width`, `height`, `caption`, `blur_hash`, `upload_timestamp`, and
+`client_uuid`.
+
+**Link into a message** — set `DataMessage.attachments: Vec<AttachmentPointer>`
+(the field is `tag = 11` in the generated proto) and send via the existing
+`send_message` / `send_message_to_group`.
+
+**Download** — `Manager::get_attachment`:
+
+```rust
+pub async fn get_attachment(&self, pointer: &AttachmentPointer) -> Result<Vec<u8>, Error<S::Error>>
+```
+
+It streams the ciphertext, **verifies the SHA-256 digest against
+`pointer.digest`**, decrypts with `pointer.key`, and returns plaintext bytes.
+A digest mismatch is an error, so a corrupted download fails loudly.
+
+Useful on the pointer without any download: `thumbnail` (a JPEG blob in the
+protocol itself), `blur_hash`, `file_name`, `content_type`, `size`, `width`,
+`height`, `caption`, `flags`.
+
+`AttachmentPointerFlags` values: `VoiceMessage = 1`, `Borderless = 2`,
+`Gif = 8`.
+
+## Decisions
+
+### 1. Model: an `Attachment` on `Message`, not a string
+
+```rust
+pub struct Attachment {
+    pub content_type: String,
+    pub file_name: Option<String>,
+    pub size: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub caption: Option<String>,
+    /// Hex SHA-256 of the ciphertext, as sent. Doubles as our cache key.
+    pub digest: Option<String>,
+    /// Present once the bytes are on local disk.
+    pub local_path: Option<PathBuf>,
+    pub flags: u32,
+}
+
+pub struct Message {
+    // …existing fields…
+    pub attachments: Vec<Attachment>,
+}
+```
+
+`body` stays a `String` and may legitimately be empty for an attachment-only
+message. `message_from_content` changes its gate from "body is non-empty" to
+"body is non-empty **or** there is at least one attachment", which is the
+single line that makes photos visible. `content_body` stays pure and keeps its
+"caller decides what an empty body means" contract.
+
+`Attachment` carries **no `key`** — that field is the symmetric encryption
+key for this one file and must not be persisted into anything long-lived or
+logged. It is read from the `AttachmentPointer` only at download time.
+
+### 2. One attachment per message in M4
+
+`DataMessage.attachments` is a `Vec`, so multiple is representable. M4 sends
+exactly one: the command carries a single `PathBuf`. Widening `Command` to
+`Vec<PathBuf>` later is source-compatible for the UI and an internal change in
+the core, so this is a deferral, not a redesign.
+
+### 3. Size cap at 100 MiB, enforced before reading the file
+
+```rust
+pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+```
+
+Signal Desktop's limit is 100 MB and peers will reject more. Enforce it with a
+`metadata()` length check **before** `fs::read`, so an oversized file is
+rejected without being loaded.
+
+Memory is the real reason for the cap. `upload_attachment` takes
+`Vec<u8>` **by value**, pads it, and encrypts in place — so a file is fully
+resident, and the padding pass allocates the padded copy too. At 100 MB that
+is ~107 MB padded, roughly twice over during the resize. The cap bounds
+peak core-thread memory at a few hundred MB rather than an amount set by
+whatever the peer sends us.
+
+### 4. Lazy download, explicit command
+
+Receiving a message does **not** fetch bytes. The transcript shows what the
+pointer describes — thumbnail if present, otherwise content type, file name,
+and a human-readable size — and downloading is a user action.
+
+This is not just politeness about bandwidth. `core.rs` bootstraps by replaying
+**every stored message in every chat** at startup, and history is unbounded
+precisely because we cannot backfill it (see the README's known limitations).
+Auto-download would turn a cold start into "download every photo this account
+has ever received".
+
+```rust
+Command::DownloadAttachment { thread, message_id, digest }
+Event::AttachmentReady { thread, message_id, digest, path }   // or Event::Error
+```
+
+Keying on `(thread, message_id, digest)` rather than an index means a redraw,
+a scroll, or a re-bootstrap cannot mix up which attachment resolved.
+
+### 5. Cache on disk, keyed by digest
+
+`~/.local/share/blip/attachments/<digest-hex>`, next to `store.db3` from
+`core::data_dir()`.
+
+`pointer.digest` is the SHA-256 of the ciphertext, which the server sends and
+`get_attachment` already verifies against — so the path is deterministic and
+self-checking: a file already at that path is the right bytes. Download
+writes to a `.part` sibling and renames on success, so an interrupted download
+cannot leave a truncated file that later looks cached.
+
+No eviction in M4 (non-goal), but note it: the cache is unbounded until M6.
+
+### 6. Reuse the send echo rather than inventing a second mechanism
+
+Outgoing attachments are found by the **deterministic send timestamp**, exactly
+like `SendText`: look the `Content` up in the store and re-normalize it. That
+is why `message_from_content` must surface attachments — the echo path and the
+history path are the same function, and there is no new matching logic to get
+wrong.
+
+### 7. New app dependencies, and why
+
+`app/` currently has `blip-core`, `eframe`, `tokio` only.
+
+- **File picker:** `rfd`. egui has no native file dialog, and shelling out to
+  a platform helper is worse.
+- **Decoding images to a texture:** `image` (already in the dependency tree at
+  0.25 via eframe, so no new compile cost) plus `egui::ColorImage::from_bytes`,
+  cached in `egui::Context::load_texture` keyed by digest.
+  **Not** `egui_extras::install_image_loaders`: eframe 0.33 does not re-export
+  `egui_extras` (it is absent from `Cargo.lock`), so that path means adopting
+  and wiring another crate for one loader registration.
+
+Both are UI-side only; per ADR 0001 they stay in `app/`.
+
+## Risks and open questions
+
+Ordered by how likely they are to cost time.
+
+1. **`DataMessage.flags` may need an attachment bit — verify against a real
+   phone first.** The generated proto has `flags: Option<u32>` but no typed
+   constants, and nothing in presage or libsignal-service sets it for
+   attachments (the only `flags:` assignment in either crate is
+   `AttachmentPointer.flags` in `sender.rs`). Signal's own clients set flag
+   bits on `DataMessage` for attachment/voice/quote. If the bit is required,
+   omitting it may mean the peer receives a message with a pointer it does not
+   render. **Do this before writing UI code:** send a real attachment to a real
+   phone and confirm it appears. Budget a day, not an afternoon.
+2. **History and attachments.** Does the presage SQLite store persist
+   `DataMessage.attachments` so that a later `stored_contents` replay still
+   sees them, or does it strip them? Verify with `store_roundtrip.rs` before
+   relying on lazy download for old messages — if they are stripped, old
+   attachments become un-downloadable and Decision 4 needs a caveat.
+3. **Group attachments.** `send_message_to_group` takes the same `DataMessage`,
+   so the shape works, but group attachment quotas and dimensions have not
+   been tested. If group sending proves flaky, ship M4 for 1:1 and say so.
+4. **Mirrored sends from our own phone.** When the primary device sends a
+   photo, we get a `SynchronizeMessage::Sent`. `content_body` handles that
+   variant for text; the attachment equivalent needs the same treatment or
+   photos sent from the phone will be invisible in our transcript.
+
+## Implementation order
+
+Each step is independently shippable and leaves `main` green.
+
+1. **Model + normalization** — add `Attachment`/`Message.attachments`, extend
+   `content_body` and `message_from_content` with fixtures in
+   `core/tests/receipts.rs` (or a new `core/tests/attachments.rs`). This alone
+   makes inbound attachments *visible as metadata* with no network work, and
+   is pure-function testable per ADR 0001. Also resolves risk 2.
+2. **Download path** — `Command::DownloadAttachment` / `Event::AttachmentReady`,
+   the digest-keyed cache, `local_path` populated. Testable against a
+   `TempStore` for the cache mechanics.
+3. **Send path** — `upload_attachment` + `DataMessage.attachments` + the
+   existing timestamp echo. Verify against a real phone (risk 1) before
+   building any UI on top.
+4. **UI** — attachment row in the bubble (thumbnail / file tile), `rfd` picker,
+   `image` decode + texture cache, download button, size formatting.
+5. **Demo parity** — `demo::sample_messages` gains an attachment message, so
+   `--demo` exercises the whole rendering path with no linked account.
+
+## Acceptance criteria
+
+- An inbound photo from a peer appears in the transcript of a linked device,
+  with file name, type, and size, and no bytes downloaded until asked.
+- Clicking it downloads, decrypts, digest-verifies, and renders the image.
+- An outbound photo appears in our own transcript via the send echo, with a
+  delivery glyph, and is readable on the phone.
+- Attachments survive an app restart (cache path + store persistence).
+- A caption renders as the message body; a caption-less attachment renders
+  as an attachment-only bubble.
+- An image over `MAX_ATTACHMENT_BYTES` is rejected without being read into
+  memory, and the failure surfaces as `Event::Error`.
+- A file (non-image) renders as a labelled tile, not a broken image.
+- `--demo` shows an attachment without a linked account.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+  -- -D warnings`, and `cargo test --workspace` are all green.

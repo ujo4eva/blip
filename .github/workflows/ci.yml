@@ -1,0 +1,82 @@
+name: CI
+
+# `master`, not `main`: the default branch was renamed. If you change it
+# again, change it here too or CI will silently never run again.
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+# A newer push to the same ref makes the in-flight run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    # The native libsignal build is slow but not unbounded; a hung job here
+    # means something wedged, not something slow.
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        # presage compiles libsignal as C++ via cmake and bindgen, so protoc,
+        # clang/libclang and cmake are required before any cargo command.
+        # Keep in sync with the prerequisites in README.md.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            clang \
+            libclang-dev \
+            libssl-dev \
+            perl \
+            pkg-config \
+            protobuf-compiler
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Show toolchain
+        # No setup-rust action on purpose: rustup honours rust-toolchain.toml
+        # automatically and installs the pinned toolchain plus its rustfmt and
+        # clippy components. One source of truth for the version.
+        run: rustc --version && cargo --version && cargo fmt --version
+
+      # ---- Static gates first: cheap failures before expensive ones. ----
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Enforces ADR 0001: the UI must never see a presage or libsignal type.
+      # The rule is currently documentation-only; this makes it enforced.
+      - name: Architecture boundary (ADR 0001)
+        run: |
+          if grep -rn presage app/ ; then
+            echo "::error::app/ must not reference presage — that belongs in core/ (ADR 0001)"
+            exit 1
+          fi
+          echo "ok: no presage types in app/"
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      # ---- Then the tests. Offline, no linked account, no secrets. ----
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Release build
+        run: cargo build --workspace --release --locked
