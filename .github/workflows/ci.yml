@@ -19,13 +19,18 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # Pinned to 24.04, not ubuntu-latest: the floating label migrates to
+    # Ubuntu 26 on 2026-10-19, and this stack (libsignal via cmake/bindgen,
+    # protoc, libclang, OpenSSL) is exactly the kind that breaks on an OS
+    # bump. Same reasoning as the toolchain pin in ADR 0002 — pin the thing
+    # that breaks the build, upgrade it deliberately.
+    runs-on: ubuntu-24.04
     # The native libsignal build is slow but not unbounded; a hung job here
     # means something wedged, not something slow.
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install native build dependencies
         # presage compiles libsignal as C++ via cmake and bindgen, so protoc,
