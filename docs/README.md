@@ -26,6 +26,9 @@ up front.
 
 ## Conventions
 
+- **`master` is protected.** Changes land through a pull request whose `verify`
+  check passes; direct pushes are blocked, including for the repo owner. Branch
+  per change, merge the PR yourself once CI is green.
 - **An ADR is immutable once accepted.** If a decision changes, write a new
   ADR that supersedes it and leave the old one readable — the history is the
   point.
