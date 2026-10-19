@@ -34,6 +34,9 @@ CI runs the same gates on every push and pull request: `cargo fmt --check`,
 boundary check (see ADR 0001), `cargo test --workspace`, and a release build.
 It reads `rust-toolchain.toml` rather than hardcoding a version.
 
+`master` is protected: changes land as pull requests that must pass CI, and
+direct pushes are blocked for everyone.
+
 ## Design documentation
 
 - [docs/](docs/) — index of design records and specs
