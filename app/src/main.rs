@@ -193,6 +193,7 @@ impl BlipApp {
                     outgoing: true,
                     status: Some(MessageStatus::Sent),
                     sent_at: 0,
+                    attachments: Vec::new(),
                 };
                 if let Some(entry) = self.chats.get_mut(idx) {
                     entry.messages.push(message);

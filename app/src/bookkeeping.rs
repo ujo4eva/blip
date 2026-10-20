@@ -137,6 +137,7 @@ mod tests {
             outgoing: sender.is_none(),
             status: None,
             sent_at: id,
+            attachments: Vec::new(),
         }
     }
 
@@ -255,6 +256,7 @@ mod tests {
             outgoing: true,
             status,
             sent_at: id,
+            attachments: Vec::new(),
         }
     }
 

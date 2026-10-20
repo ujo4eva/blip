@@ -9,7 +9,7 @@
 
 use chrono::TimeZone;
 use presage::libsignal_service::content::{
-    Content, ContentBody, DataMessage, Metadata, ReceiptMessage, SyncMessage,
+    AttachmentPointer, Content, ContentBody, DataMessage, Metadata, ReceiptMessage, SyncMessage,
 };
 use presage::libsignal_service::protocol::{DeviceId, ServiceId};
 use presage::model::identity::OnNewIdentity;
@@ -51,19 +51,54 @@ pub fn metadata(sender: &str, destination: &str, ts: u64) -> Metadata {
 
 /// A plain text `DataMessage` from `sender`, stored under timestamp `ts`.
 pub fn data_message(sender: &str, destination: &str, ts: u64, body: &str) -> Content {
+    data_message_attachments(sender, destination, ts, body, Vec::new())
+}
+
+/// A `DataMessage` carrying attachment pointers, stored under timestamp `ts`.
+pub fn data_message_attachments(
+    sender: &str,
+    destination: &str,
+    ts: u64,
+    body: &str,
+    attachments: Vec<AttachmentPointer>,
+) -> Content {
     Content {
         metadata: metadata(sender, destination, ts),
         body: ContentBody::DataMessage(DataMessage {
             body: Some(body.to_string()),
             timestamp: Some(ts),
+            attachments,
             ..Default::default()
         }),
+    }
+}
+
+/// One `AttachmentPointer` as peers send them: a stable 32-byte digest to
+/// key the cache on later, plus the metadata the transcript shows.
+pub fn attachment_pointer(file_name: &str, content_type: &str, size: u32) -> AttachmentPointer {
+    AttachmentPointer {
+        content_type: Some(content_type.to_string()),
+        file_name: Some(file_name.to_string()),
+        size: Some(size),
+        digest: Some(vec![7u8; 32]),
+        ..Default::default()
     }
 }
 
 /// The shape of an *outgoing* message mirrored back by our primary device:
 /// a `SynchronizeMessage` carrying `Sent`.
 pub fn sync_sent(sender: &str, ts: u64, body: &str) -> Content {
+    sync_sent_attachments(sender, ts, body, Vec::new())
+}
+
+/// A mirrored send carrying attachment pointers, as the primary device sends
+/// when it uploads a photo.
+pub fn sync_sent_attachments(
+    sender: &str,
+    ts: u64,
+    body: &str,
+    attachments: Vec<AttachmentPointer>,
+) -> Content {
     Content {
         // client_timestamp == the Sent timestamp, because `save_message` keys
         // rows on client_timestamp while `ContentExt::timestamp` reports the
@@ -77,6 +112,7 @@ pub fn sync_sent(sender: &str, ts: u64, body: &str) -> Content {
                     message: Some(DataMessage {
                         body: Some(body.to_string()),
                         timestamp: Some(ts),
+                        attachments,
                         ..Default::default()
                     }),
                     ..Default::default()

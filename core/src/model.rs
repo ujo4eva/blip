@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 /// A Signal conversation: 1:1 with a contact, or a group.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -42,6 +43,29 @@ pub struct Message {
     /// outgoing messages we have not confirmed yet.
     pub status: Option<MessageStatus>,
     pub sent_at: u64,
+    /// Attachments on this message, in protocol order. An attachment-only
+    /// message has an empty `body` but is not empty.
+    pub attachments: Vec<Attachment>,
+}
+
+/// One attachment on a message, as described by the protocol pointer.
+///
+/// This never carries the attachment's symmetric encryption `key`: that is
+/// per-file secret material from the `AttachmentPointer` and must not be
+/// persisted or logged. It is read from the pointer only at download time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attachment {
+    pub content_type: String,
+    pub file_name: Option<String>,
+    pub size: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub caption: Option<String>,
+    /// Hex SHA-256 of the ciphertext, as sent. Doubles as our cache key.
+    pub digest: Option<String>,
+    /// Present once the bytes are on local disk.
+    pub local_path: Option<PathBuf>,
+    pub flags: u32,
 }
 
 /// A message status indicator for outgoing messages.
