@@ -10,7 +10,7 @@ use presage::libsignal_service::protocol::ServiceId;
 use presage::store::{ContentExt, ContentsStore, Thread as PresageThread};
 
 pub use crate::core::chat_list;
-pub use crate::messages::content_body;
+pub use crate::messages::{content_attachments, content_body};
 use crate::model::{Message, MessageStatus, Thread};
 
 /// Errors from mapping a [`Thread`] back to presage's representation.
@@ -144,5 +144,6 @@ pub async fn sent_message<S: ContentsStore>(
         outgoing: true,
         status: Some(MessageStatus::Sent),
         sent_at,
+        attachments: content_attachments(content),
     })
 }

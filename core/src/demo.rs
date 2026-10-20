@@ -32,6 +32,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 body: "Bless the Lord o my soul".into(),
                 outgoing: true,
                 sent_at: 1_000,
+                attachments: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -42,6 +43,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 body: "O my soul\nWorship His Holy Name".into(),
                 outgoing: true,
                 sent_at: 1_060,
+                attachments: Vec::new(),
             },
         ],
         Thread::Contact(_) => vec![
@@ -54,6 +56,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 body: "The engine weaves algebraic patterns.".into(),
                 outgoing: false,
                 sent_at: 1_000,
+                attachments: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -64,6 +67,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 body: "Just like the Jacquard loom weaves flowers and leaves.".into(),
                 outgoing: true,
                 sent_at: 1_060,
+                attachments: Vec::new(),
             },
         ],
         Thread::Group(_) => vec![
@@ -76,6 +80,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 body: "Meeting at 6 to discuss the punch cards?".into(),
                 outgoing: false,
                 sent_at: 2_000,
+                attachments: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -86,6 +91,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 body: "I'll bring the diagrams.".into(),
                 outgoing: true,
                 sent_at: 2_060,
+                attachments: Vec::new(),
             },
         ],
     }
