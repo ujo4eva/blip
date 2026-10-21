@@ -1,12 +1,20 @@
-//! Attachment normalization (M4 step 1).
+//! Attachment normalization (M4 step 1) and the download cache (M4 step 2).
 //!
 //! Before this milestone an inbound photo dropped on the floor: its body was
 //! empty or absent, and `message_from_content` gated on a non-empty body, so
 //! the message never reached the transcript. These fixtures pin the new gate —
 //! *"body non-empty or attachments non-empty"* — and the pointer mapping.
+//!
+//! The download side is exercised through its offline parts: digest
+//! validation, the atomic cache write, and the (thread, message, digest)
+//! pointer lookup. The network call itself (`get_attachment`) needs a live
+//! session; the send-path verification against a real phone covers it then.
 
 mod common;
 
+use blip_core::attachments::{
+    cache_path, find_pointer, is_cached, validate_digest, write_cached, AttachmentError,
+};
 use blip_core::model::Thread;
 use blip_core::{message_from_content, sent_message, stored_contents};
 use presage::libsignal_service::content::ContentBody;
@@ -173,4 +181,111 @@ async fn attachment_pointers_survive_a_store_roundtrip() {
         .expect("echo found");
     assert_eq!(echo.attachments.len(), 1);
     assert_eq!(echo.attachments[0].content_type, "image/png");
+}
+
+/// The digest becomes a filename, and it arrives peer-controlled through the
+/// store: anything that is not a lowercase SHA-256 hex string must be
+/// rejected before it can shape a path.
+#[test]
+fn malformed_digests_are_rejected_at_the_boundary() {
+    for digest in [
+        "../evil",
+        "/etc/passwd",
+        "",
+        "0".repeat(63).as_str(),          // one hex short
+        "0".repeat(65).as_str(),          // one hex long
+        "0".repeat(32).as_str(),          // half a sha-256
+        "A".repeat(64).as_str(),          // uppercase is not our hex form
+        &format!("0{}g", "0".repeat(62)), // not a hex digit at all
+    ] {
+        assert!(
+            matches!(validate_digest(digest), Err(AttachmentError::InvalidDigest)),
+            "digest {digest:?} must be rejected"
+        );
+        assert!(
+            cache_path(std::path::Path::new("/tmp/x"), digest).is_err(),
+            "cache_path must fail closed for {digest:?}"
+        );
+    }
+
+    assert!(validate_digest(&fixture_digest()).is_ok());
+}
+
+/// Correct bytes, never a partial file: interrupted downloads cannot leave
+/// a truncated file that later looks cached.
+#[test]
+fn cache_write_is_atomic_and_idempotent() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let dir = temp.path();
+
+    assert!(is_cached(dir, &fixture_digest()).is_none());
+
+    let path = write_cached(dir, &fixture_digest(), b"plaintext").expect("first write");
+    assert_eq!(path, cache_path(dir, &fixture_digest()).unwrap());
+    assert_eq!(
+        std::fs::read(&path).expect("read back"),
+        b"plaintext",
+        "the bytes the sender hashed are the bytes on disk"
+    );
+    assert!(
+        !path.with_extension("part").exists()
+            && !dir.join(format!("{}.part", fixture_digest())).exists(),
+        "no .part sibling lingers after a succesful rename"
+    );
+
+    // A second download of the same digest overwrites cleanly.
+    write_cached(dir, &fixture_digest(), b"plaintext").expect("overwrite");
+    assert_eq!(std::fs::read(&path).unwrap(), b"plaintext");
+
+    assert!(is_cached(dir, &fixture_digest()).is_some());
+}
+
+/// The lookup keys on (thread, message, digest), not on an index: a redraw
+/// or re-bootstrap cannot resolve the wrong attachment.
+#[tokio::test]
+async fn find_pointer_keys_on_thread_message_and_digest() {
+    // The `TempStore` must stay alive: it owns the temp directory with the db.
+    let temp = TempStore::open().await;
+    let store = &temp.store;
+    let thread = presage_thread(PEER_ACI);
+    let ui_thread = Thread::Contact(PEER_ACI.into());
+    let sent_at = 1_700_000_000_005;
+
+    store
+        .save_message(
+            &thread,
+            data_message_attachments(
+                PEER_ACI,
+                OUR_ACI,
+                sent_at,
+                "",
+                vec![
+                    attachment_pointer("first.jpg", "image/jpeg", 101),
+                    attachment_pointer("second.png", "image/png", 202),
+                ],
+            ),
+        )
+        .await
+        .expect("save");
+
+    let found = find_pointer(store, &ui_thread, OUR_ACI, sent_at, &fixture_digest())
+        .await
+        .expect("digest present on the message");
+    assert_eq!(found.content_type.as_deref(), Some("image/jpeg"));
+
+    // Wrong digest on a real message, and wrong message for a real digest.
+    let stray = find_pointer(store, &ui_thread, OUR_ACI, sent_at, &"ab".repeat(32))
+        .await
+        .expect_err("no such attachment here");
+    assert!(matches!(stray, AttachmentError::UnknownAttachment));
+    let stray = find_pointer(store, &ui_thread, OUR_ACI, sent_at + 1, &fixture_digest())
+        .await
+        .expect_err("no message stored under that timestamp");
+    assert!(matches!(stray, AttachmentError::UnknownMessage));
+
+    // Even in an empty thread: an unknown request is an error, not a panic.
+    let empty = find_pointer(store, &Thread::NoteToSelf, OUR_ACI, 1, &fixture_digest())
+        .await
+        .expect_err("nothing stored");
+    assert!(matches!(empty, AttachmentError::UnknownMessage));
 }

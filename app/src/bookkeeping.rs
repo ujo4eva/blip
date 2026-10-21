@@ -93,6 +93,38 @@ pub fn set_status(
     });
 }
 
+/// Record that a downloaded attachment is now on disk.
+///
+/// A download can finish after more messages arrived, so the message is
+/// found by id and the attachment by digest, not by position. Unknown
+/// combinations are ignored: the transcript may have changed since the
+/// download was requested.
+/// Record that a downloaded attachment is now on disk.
+///
+/// A download can finish after more messages arrived, so the message is
+/// found by id and the attachment by digest, not by position. Unknown
+/// combinations are ignored: the transcript may have changed since the
+/// download was requested.
+pub fn set_attachment_path(
+    chats: &mut [ChatEntry],
+    thread: &Thread,
+    message_id: u64,
+    digest: &str,
+    path: &std::path::Path,
+) {
+    let Some(entry) = chats.iter_mut().find(|entry| &entry.thread == thread) else {
+        return;
+    };
+    let Some(message) = entry.messages.iter_mut().find(|m| m.id == message_id) else {
+        return;
+    };
+    for attachment in &mut message.attachments {
+        if attachment.digest.as_deref() == Some(digest) {
+            attachment.local_path = Some(path.to_path_buf());
+        }
+    }
+}
+
 /// The newest message id in a thread that still needs a read receipt.
 ///
 /// Returns `None` when there is nothing new to acknowledge, so the UI does not
@@ -196,6 +228,82 @@ mod tests {
         push_message(&mut chats, msg.clone());
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].messages.len(), 1);
+    }
+
+    /// A download finishing late must still land on the right message and
+    /// the right attachment, and must leave other attachments alone.
+    #[test]
+    fn a_downloaded_path_lands_on_its_message_and_digest() {
+        use blip_core::model::Attachment;
+
+        let mut chats = vec![ChatEntry {
+            thread: Thread::Contact(ACI.into()),
+            title: "Peer".into(),
+            is_group: false,
+            messages: vec![
+                message(Thread::Contact(ACI.into()), 1, "text", Some(ACI)),
+                {
+                    let mut m = message(Thread::Contact(ACI.into()), 2, "", Some(ACI));
+                    m.attachments = vec![
+                        Attachment {
+                            content_type: "image/jpeg".into(),
+                            file_name: Some("a.jpg".into()),
+                            size: Some(10),
+                            width: None,
+                            height: None,
+                            caption: None,
+                            digest: Some("a".repeat(64)),
+                            local_path: None,
+                            flags: 0,
+                        },
+                        Attachment {
+                            content_type: "image/png".into(),
+                            file_name: Some("b.png".into()),
+                            size: Some(20),
+                            width: None,
+                            height: None,
+                            caption: None,
+                            digest: Some("b".repeat(64)),
+                            local_path: None,
+                            flags: 0,
+                        },
+                    ];
+                    m
+                },
+            ],
+        }];
+
+        set_attachment_path(
+            &mut chats,
+            &Thread::Contact(ACI.into()),
+            2,
+            "a".repeat(64).as_str(),
+            std::path::Path::new("/tmp/cache/a"),
+        );
+
+        let attachments = &chats[0].messages[1].attachments;
+        assert_eq!(
+            attachments[0].local_path.as_deref(),
+            Some(std::path::Path::new("/tmp/cache/a")),
+        );
+        assert_eq!(attachments[1].local_path, None, "untouched attachment");
+        assert_eq!(chats[0].messages[0].attachments.len(), 0);
+
+        // Unknown message / thread combinations are no-ops, never panics.
+        set_attachment_path(
+            &mut chats,
+            &Thread::Contact(ACI.into()),
+            99,
+            "b".repeat(64).as_str(),
+            std::path::Path::new("/tmp/cache/b"),
+        );
+        set_attachment_path(
+            &mut chats,
+            &Thread::NoteToSelf,
+            2,
+            "b".repeat(64).as_str(),
+            std::path::Path::new("/tmp/cache/b"),
+        );
     }
 
     /// The chat list is not always bootstrapped before history arrives.

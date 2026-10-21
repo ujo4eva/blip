@@ -37,38 +37,50 @@ pub fn content_body(content: &Content) -> Option<String> {
 /// pointers. `Sent.attachments` (a second, older shape) is not modeled;
 /// nothing we have seen in the pinned store uses it.
 pub fn content_attachments(content: &Content) -> Vec<Attachment> {
+    content_pointers(content)
+        .iter()
+        .map(attachment_from_pointer)
+        .collect()
+}
+
+/// The raw protocol pointers on a message, in protocol order.
+///
+/// Unlike [`content_attachments`], these still carry the per-file encryption
+/// `key`: they are handed to `get_attachment` at download time and must
+/// never be persisted into anything long-lived or logged.
+pub fn content_pointers(content: &Content) -> Vec<AttachmentPointer> {
     match &content.body {
-        ContentBody::DataMessage(data) => attachments(&data.attachments),
+        ContentBody::DataMessage(data) => data.attachments.clone(),
         ContentBody::SynchronizeMessage(sync) => match sync.content.as_ref() {
             Some(presage::proto::sync_message::Content::Sent(sent)) => sent
                 .message
                 .as_ref()
-                .map_or_else(Vec::new, |message| attachments(&message.attachments)),
+                .map_or_else(Vec::new, |message| message.attachments.clone()),
             _ => Vec::new(),
         },
         _ => Vec::new(),
     }
 }
 
-fn attachments(pointers: &[AttachmentPointer]) -> Vec<Attachment> {
-    pointers
-        .iter()
-        .map(|pointer| Attachment {
-            content_type: pointer.content_type.clone().unwrap_or_default(),
-            file_name: pointer.file_name.clone(),
-            size: pointer.size,
-            width: pointer.width,
-            height: pointer.height,
-            caption: pointer.caption.clone(),
-            // The pointer digest is raw bytes; hex is stable to persist and log.
-            digest: pointer
-                .digest
-                .as_ref()
-                .map(|digest| digest.iter().map(|b| format!("{b:02x}")).collect()),
-            local_path: None,
-            flags: pointer.flags.unwrap_or_default(),
-        })
-        .collect()
+/// Hex-encode a digest: the cache filename and UI-facing form.
+pub fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn attachment_from_pointer(pointer: &AttachmentPointer) -> Attachment {
+    Attachment {
+        content_type: pointer.content_type.clone().unwrap_or_default(),
+        file_name: pointer.file_name.clone(),
+        size: pointer.size,
+        width: pointer.width,
+        height: pointer.height,
+        caption: pointer.caption.clone(),
+        // Hex is stable to persist, log, and share with the UI; the raw
+        // bytes stay inside the pointer.
+        digest: pointer.digest.as_ref().map(|bytes| hex_digest(bytes)),
+        local_path: None,
+        flags: pointer.flags.unwrap_or_default(),
+    }
 }
 
 /// Convert one presage `Content` into a blip `Message`, if it carries a

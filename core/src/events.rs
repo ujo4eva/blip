@@ -1,4 +1,5 @@
 use crate::model::{Chat, Message, MessageStatus, Thread};
+use std::path::PathBuf;
 
 /// Events flowing from the Signal core to the UI.
 #[derive(Debug)]
@@ -21,6 +22,15 @@ pub enum Event {
     },
     /// Initial sync of the queue drained; safe to send now.
     Synced,
+    /// The bytes of a requested attachment are on disk.
+    AttachmentReady {
+        thread: Thread,
+        message_id: u64,
+        /// Hex SHA-256 of the ciphertext, as requested.
+        digest: String,
+        /// Where the plaintext now lives in the cache.
+        path: PathBuf,
+    },
     /// A linkable QR code is available during provisioning.
     QrCode {
         url: String,

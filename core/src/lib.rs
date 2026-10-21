@@ -1,3 +1,4 @@
+pub mod attachments;
 pub mod commands;
 pub mod core;
 pub mod demo;
@@ -14,7 +15,7 @@ mod test_support;
 pub use commands::Command;
 pub use core::{now_millis, read_receipt_body, SignalCore, CORE_STACK_SIZE, RECONNECT_DELAY};
 pub use events::Event;
-pub use messages::{content_attachments, content_body, message_from_content};
+pub use messages::{content_attachments, content_body, content_pointers, message_from_content};
 pub use model::{Chat, Message, MessageStatus, Thread};
 pub use receipts::{receipt_statuses, status_of, StatusUpdate};
 pub use store::{
