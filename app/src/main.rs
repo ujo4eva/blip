@@ -9,7 +9,9 @@ use eframe::egui;
 mod bookkeeping;
 mod link_screen;
 
-use bookkeeping::{push_message, set_status, unread_message_id, upsert_chat, ChatEntry};
+use bookkeeping::{
+    push_message, set_attachment_path, set_status, unread_message_id, upsert_chat, ChatEntry,
+};
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
@@ -158,6 +160,14 @@ impl BlipApp {
             }
             Event::Synced => {
                 self.status = "synced".into();
+            }
+            Event::AttachmentReady {
+                thread,
+                message_id,
+                digest,
+                path,
+            } => {
+                set_attachment_path(&mut self.chats, &thread, message_id, digest.as_str(), &path);
             }
             Event::Error(e) => {
                 self.status = format!("error: {e}");

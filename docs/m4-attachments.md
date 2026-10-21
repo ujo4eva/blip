@@ -1,6 +1,8 @@
 # M4 — Attachments
 
-- **Status:** proposed (not yet implemented)
+- **Status:** in progress — steps 1 (model + normalization, #3) and 2
+  (download path, this change) are merged; send path, UI, and demo parity
+  remain
 - **Depends on:** [ADR 0001](adr/0001-core-app-boundary.md)
 - **Milestone:** M4 on the README roadmap
 
@@ -26,23 +28,23 @@ Explicitly **not** in this milestone, so the scope is falsifiable:
 
 ## Current state
 
-The plumbing is already stubbed; the substance is missing.
+Steps 1–2 merged. What remains is the send path, the UI, and demo parity.
 
-- `Command::SendAttachment { thread, path: PathBuf, caption: Option<String> }`
-  exists (`core/src/commands.rs:17`) and is matched as a **no-op** at
-  `core/src/core.rs:371`, commented `// M4`.
-- `model::Message` has only `body: String`. There is nowhere to put an
-  attachment.
-- `messages::content_body` returns `Some(body)` for `DataMessage` and
-  `Some(sent.body)` for a mirrored `SynchronizeMessage::Sent`, and `None`
-  for everything else — **including attachment messages**, whose `body` is
-  empty or absent.
-- `messages::message_from_content` drops anything whose body is empty
-  (`if body.is_empty() { return None }`). So today an inbound photo is not
-  merely un-rendered: it is **invisible**, and an outbound one never echoes
-  into the UI at all.
-
-That last point is the crux. M4 is mostly a model problem, not a network one.
+- Done: `model::Attachment` exists on `Message.attachments`;
+  `content_attachments` / `content_pointers` surface pointers from both
+  `DataMessage` and mirrored `SynchronizeMessage::Sent` (right, old text:
+  *"an inbound photo is invisible"*, no longer true); the gate in
+  `message_from_content` is now *body or attachments*.
+- Done: `Command::DownloadAttachment { thread, message_id, digest }` and
+  `Event::AttachmentReady` (spec decision 4); digest-keyed cache in
+  `core/src/attachments.rs` under `<data dir>/attachments` (decision 5),
+  `.part`-then-rename, digests validated as lowercase SHA-256 hex before
+  they can shape a path; the send echo (`sent_message`) carries pointers;
+  a `TempStore` roundtrip test proves pointers replay from the presage
+  store, resolving risk 2 by test as well as by construction.
+- Still missing: `Command::SendAttachment` is matched as a **no-op** in
+  `core/src/core.rs`; nothing in the UI requests a download or renders
+  `local_path`; `demo::sample_messages` has no attachment message.
 
 ## What presage gives us
 

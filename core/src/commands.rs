@@ -19,6 +19,16 @@ pub enum Command {
         path: PathBuf,
         caption: Option<String>,
     },
+    /// Download the bytes of a previously received attachment.
+    ///
+    /// Keyed on the (thread, message, digest) triple rather than an index so
+    /// a redraw or re-bootstrap cannot resolve the wrong one.
+    DownloadAttachment {
+        thread: Thread,
+        message_id: u64,
+        /// Hex SHA-256 of the ciphertext, as shown on the message.
+        digest: String,
+    },
     /// React to a message (empty emoji = remove).
     SendReaction {
         thread: Thread,

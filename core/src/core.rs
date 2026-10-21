@@ -147,6 +147,48 @@ impl Session {
         None
     }
 
+    /// Download an attachment into the digest-keyed cache, or report that
+    /// it is already there.
+    async fn download_attachment(
+        &self,
+        thread: &Thread,
+        message_id: u64,
+        digest: &str,
+    ) -> Result<PathBuf, String> {
+        use crate::attachments::{find_pointer, is_cached, write_cached};
+
+        let dir = crate::attachments::attachments_dir(&data_dir());
+        fs::create_dir_all(&dir).map_err(|e| format!("attachment cache: {e}"))?;
+
+        // Resolve the request to a real stored pointer first: the cache is
+        // named by digest, but a request that names no message we hold is
+        // an error even if the bytes happen to be cached.
+        let pointer = find_pointer(
+            self.manager.store(),
+            thread,
+            &self.our_aci,
+            message_id,
+            digest,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if let Some(path) = is_cached(&dir, digest) {
+            return Ok(path);
+        }
+
+        // Downloads and decrypts, and verifies the SHA-256 digest against
+        // `pointer.digest`, so the cached bytes are what the sender hashed.
+        // The pointer carries the per-file encryption key, sourced from the
+        // store at this moment and kept out of any persistence or log.
+        let bytes = self
+            .manager
+            .get_attachment(&pointer)
+            .await
+            .map_err(|e| format!("attachment download: {e:?}"))?;
+        write_cached(&dir, digest, &bytes).map_err(|e| e.to_string())
+    }
+
     /// Tell the peer we read up to `message_id` in a thread.
     ///
     /// presage has no read-receipt helper, but a receipt is just another
@@ -368,7 +410,29 @@ async fn async_main(
                         }
                     }
                     Command::SendReaction { .. } => {}   // M5
-                    Command::SendAttachment { .. } => {} // M4
+                    Command::SendAttachment { .. } => {} // M4 step 3
+                    Command::DownloadAttachment {
+                        thread,
+                        message_id,
+                        digest,
+                    } => {
+                        match session
+                            .download_attachment(&thread, message_id, &digest)
+                            .await
+                        {
+                            Ok(path) => {
+                                let _ = event_tx.send(Event::AttachmentReady {
+                                    thread,
+                                    message_id,
+                                    digest,
+                                    path,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(Event::Error(format!("attachment: {e}")));
+                            }
+                        }
+                    }
                     Command::ShutDown => break,
                 }
             }
