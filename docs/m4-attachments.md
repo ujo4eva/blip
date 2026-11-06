@@ -1,8 +1,8 @@
 # M4 — Attachments
 
-- **Status:** in progress — steps 1 (model + normalization, #3) and 2
-  (download path, this change) are merged; send path, UI, and demo parity
-  remain
+- **Status:** in progress — steps 1 (model + normalization, #3), 2
+  (download path, #4) and 3 (send path, verified on a real phone) are
+  merged; UI and demo parity remain
 - **Depends on:** [ADR 0001](adr/0001-core-app-boundary.md)
 - **Milestone:** M4 on the README roadmap
 
@@ -28,7 +28,7 @@ Explicitly **not** in this milestone, so the scope is falsifiable:
 
 ## Current state
 
-Steps 1–2 merged. What remains is the send path, the UI, and demo parity.
+Steps 1–3 merged. What remains is the UI and demo parity.
 
 - Done: `model::Attachment` exists on `Message.attachments`;
   `content_attachments` / `content_pointers` surface pointers from both
@@ -42,8 +42,18 @@ Steps 1–2 merged. What remains is the send path, the UI, and demo parity.
   they can shape a path; the send echo (`sent_message`) carries pointers;
   a `TempStore` roundtrip test proves pointers replay from the presage
   store, resolving risk 2 by test as well as by construction.
-- Still missing: `Command::SendAttachment` is matched as a **no-op** in
-  `core/src/core.rs`; nothing in the UI requests a download or renders
+- Done, and verified on a real phone (see risk 1): `Command::SendAttachment` reads the
+  file through `read_for_upload` (100 MiB cap checked from metadata before
+  reading, decision 3), uploads it, and sends `attachment_message` — one
+  pointer, the caption as `body`, `DataMessage.flags` unset — to a contact or
+  group via the shared `send_data_message`. The echo reuses the text path
+  (decision 6). MIME type comes from the file extension; width/height are not
+  sent (no image decoder in core).
+- To exercise the send path without a UI: `cargo run -p blip-core --example
+  send_attachment -- "<chat title>" <file> [caption]` sends through the real
+  `SignalCore` command path and waits for a receipt (no arguments lists the
+  chats).
+- Still missing: nothing in the UI sends, requests a download, or renders
   `local_path`; `demo::sample_messages` has no attachment message.
 
 ## What presage gives us
@@ -228,7 +238,15 @@ Both are UI-side only; per ADR 0001 they stay in `app/`.
 
 Ordered by how likely they are to cost time.
 
-1. **`DataMessage.flags` may need an attachment bit — verify against a real
+1. **Resolved (2026-11-06): no `DataMessage.flags` bit is needed.** A PNG
+   with a caption, a PNG without one, and a PDF with a caption, sent to
+   Note to Self from a linked device with `flags` unset, all rendered on the
+   phone (captions once, PDF opened) and downloaded back byte-identical. Not
+   yet exercised: a send to *another* person's phone and to a group (risk 3),
+   though both use the same `DataMessage`. Verifying also surfaced a
+   server-side break, now fixed by the presage bump: uploads failed with
+   HTTP 400 until libsignal-service sent `uploadLength`. Original note:
+   **`DataMessage.flags` may need an attachment bit — verify against a real
    phone first.** The generated proto has `flags: Option<u32>` but no typed
    constants, and nothing in presage or libsignal-service sets it for
    attachments (the only `flags:` assignment in either crate is
