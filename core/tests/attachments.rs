@@ -9,20 +9,28 @@
 //! validation, the atomic cache write, and the (thread, message, digest)
 //! pointer lookup. The network call itself (`get_attachment`) needs a live
 //! session; the send-path verification against a real phone covers it then.
+//!
+//! The send side (M4 step 3) is likewise tested through its pure parts: the
+//! size cap enforced before reading, the upload spec, and the `DataMessage`
+//! that links a pointer. `upload_attachment` and the send itself need a live
+//! session, and whether peers render the result is the spec's risk 1.
 
 mod common;
 
 use blip_core::attachments::{
-    cache_path, find_pointer, is_cached, validate_digest, write_cached, AttachmentError,
+    attachment_message, attachment_spec, cache_path, content_type_for, find_pointer, is_cached,
+    read_for_upload, validate_digest, write_cached, AttachmentError, MAX_ATTACHMENT_BYTES,
 };
 use blip_core::model::Thread;
 use blip_core::{message_from_content, sent_message, stored_contents};
+use presage::libsignal_service::content::Content;
 use presage::libsignal_service::content::ContentBody;
 use presage::store::{ContentExt, ContentsStore};
+use std::path::Path;
 
 use common::{
-    attachment_pointer, data_message_attachments, presage_thread, sync_sent_attachments, TempStore,
-    OUR_ACI, PEER_ACI,
+    attachment_pointer, data_message_attachments, metadata, presage_thread, sync_sent_attachments,
+    TempStore, OUR_ACI, PEER_ACI,
 };
 
 /// The hex digest the fixture pointers carry: `vec![7u8; 32]`.
@@ -288,4 +296,139 @@ async fn find_pointer_keys_on_thread_message_and_digest() {
         .await
         .expect_err("nothing stored");
     assert!(matches!(empty, AttachmentError::UnknownMessage));
+}
+
+/// The upload spec names the file and declares a renderable MIME type, and
+/// leaves the caption off the pointer (it travels as the message body).
+#[test]
+fn upload_spec_describes_the_file() {
+    let spec = attachment_spec(Path::new("/tmp/holiday/Sunset.JPG"), 42);
+    assert_eq!(
+        spec.content_type, "image/jpeg",
+        "extension match ignores case"
+    );
+    assert_eq!(spec.length, 42);
+    assert_eq!(spec.file_name.as_deref(), Some("Sunset.JPG"));
+    assert_eq!(
+        spec.caption, None,
+        "caption goes in the body, not the pointer"
+    );
+
+    assert_eq!(content_type_for(Path::new("notes.pdf")), "application/pdf");
+    assert_eq!(
+        content_type_for(Path::new("no-extension")),
+        "application/octet-stream",
+        "unknown types are sent as a generic file"
+    );
+}
+
+/// A file within the cap is read whole, with a spec matching its length.
+#[test]
+fn small_file_reads_for_upload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("photo.png");
+    std::fs::write(&path, b"not really a png").expect("write");
+
+    let (spec, bytes) = read_for_upload(&path).expect("within the cap");
+    assert_eq!(bytes, b"not really a png");
+    assert_eq!(spec.length, bytes.len());
+    assert_eq!(spec.content_type, "image/png");
+    assert_eq!(spec.file_name.as_deref(), Some("photo.png"));
+}
+
+/// An oversized file is rejected from its metadata alone. The file here is
+/// sparse (`set_len`), so the test costs no disk and would take a long time
+/// and a lot of memory if the bytes were actually read.
+#[test]
+fn oversized_file_is_rejected_without_reading() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("huge.bin");
+    let file = std::fs::File::create(&path).expect("create");
+    file.set_len(MAX_ATTACHMENT_BYTES + 1)
+        .expect("sparse resize");
+
+    match read_for_upload(&path) {
+        Err(AttachmentError::TooLarge { size }) => assert_eq!(size, MAX_ATTACHMENT_BYTES + 1),
+        other => panic!(
+            "expected TooLarge, got {:?}",
+            other.map(|(spec, _)| spec.length)
+        ),
+    }
+}
+
+/// Exactly at the cap is allowed: the limit is inclusive.
+#[test]
+fn file_at_the_cap_is_not_rejected_by_metadata() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("edge.bin");
+    let file = std::fs::File::create(&path).expect("create");
+    file.set_len(MAX_ATTACHMENT_BYTES).expect("sparse resize");
+
+    let (spec, _) = read_for_upload(&path).expect("at the cap is allowed");
+    assert_eq!(spec.length as u64, MAX_ATTACHMENT_BYTES);
+}
+
+/// Directories and missing paths fail cleanly instead of panicking.
+#[test]
+fn non_files_are_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(matches!(
+        read_for_upload(dir.path()),
+        Err(AttachmentError::NotAFile)
+    ));
+    assert!(matches!(
+        read_for_upload(&dir.path().join("missing.jpg")),
+        Err(AttachmentError::Io(_))
+    ));
+}
+
+/// The sent message carries one pointer, the caption as its body, and the
+/// send timestamp; a blank caption is dropped rather than sent as "".
+#[test]
+fn attachment_message_links_the_pointer() {
+    let pointer = attachment_pointer("photo.jpg", "image/jpeg", 2048);
+    let message = attachment_message(pointer.clone(), Some("look!".into()), 1_700_000_000_100);
+    assert_eq!(message.body.as_deref(), Some("look!"));
+    assert_eq!(message.attachments, vec![pointer.clone()]);
+    assert_eq!(message.timestamp, Some(1_700_000_000_100));
+    assert_eq!(
+        message.flags, None,
+        "risk 1: no flag bit until a phone says so"
+    );
+
+    let bare = attachment_message(pointer.clone(), Some("   ".into()), 1);
+    assert_eq!(bare.body, None, "whitespace caption is not a body");
+    assert_eq!(attachment_message(pointer, None, 1).body, None);
+}
+
+/// What we send normalizes back to what the transcript shows: the echo path
+/// and the history path are the same function (M4 spec, decision 6).
+#[test]
+fn sent_attachment_message_normalizes_as_outgoing() {
+    let sent_at = 1_700_000_000_200;
+    let pointer = attachment_pointer("photo.jpg", "image/jpeg", 2048);
+    let content = Content {
+        metadata: metadata(OUR_ACI, PEER_ACI, sent_at),
+        body: ContentBody::DataMessage(attachment_message(pointer, Some("hi".into()), sent_at)),
+    };
+
+    let message = message_from_content(&content, OUR_ACI, None).expect("normalizes");
+    assert!(message.outgoing);
+    assert_eq!(message.id, sent_at);
+    assert_eq!(message.body, "hi");
+    assert_eq!(message.attachments.len(), 1);
+    assert_eq!(
+        message.attachments[0].file_name.as_deref(),
+        Some("photo.jpg")
+    );
+
+    // Caption-less renders as an attachment-only bubble, not nothing.
+    let pointer = attachment_pointer("photo.jpg", "image/jpeg", 2048);
+    let bare = Content {
+        metadata: metadata(OUR_ACI, PEER_ACI, sent_at + 1),
+        body: ContentBody::DataMessage(attachment_message(pointer, None, sent_at + 1)),
+    };
+    let message = message_from_content(&bare, OUR_ACI, None).expect("attachment-only");
+    assert_eq!(message.body, "");
+    assert_eq!(message.attachments.len(), 1);
 }

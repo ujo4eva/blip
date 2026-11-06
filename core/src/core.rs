@@ -217,20 +217,59 @@ impl Session {
     /// Send a text message; returns the message timestamp on success.
     async fn send_text(&mut self, thread: &Thread, body: &str) -> Result<u64, String> {
         let timestamp = now_millis();
-
-        let mut message = DataMessage {
+        let message = DataMessage {
             body: Some(body.to_string()),
+            timestamp: Some(timestamp),
             ..Default::default()
         };
-        message.timestamp = Some(timestamp);
+        self.send_data_message(thread, message, timestamp).await?;
+        Ok(timestamp)
+    }
 
+    /// Upload one file and send it, with an optional caption as the body;
+    /// returns the message timestamp on success.
+    ///
+    /// The size cap is enforced before the file is read. The echo then comes
+    /// back through the same store lookup as text (M4 spec, decision 6).
+    async fn send_attachment(
+        &mut self,
+        thread: &Thread,
+        path: &std::path::Path,
+        caption: Option<String>,
+    ) -> Result<u64, String> {
+        use crate::attachments::{attachment_message, read_for_upload};
+
+        // Resolve the thread before uploading, so a bad thread costs nothing.
+        from_thread(thread, &self.our_aci).map_err(|e| e.to_string())?;
+
+        let (spec, bytes) = read_for_upload(path).map_err(|e| e.to_string())?;
+        // Outer error: session/protocol failure. Inner: the CDN upload.
+        let pointer = self
+            .manager
+            .upload_attachment(spec, bytes)
+            .await
+            .map_err(|e| format!("upload: {e:?}"))?
+            .map_err(|e| format!("upload: {e}"))?;
+
+        let timestamp = now_millis();
+        let message = attachment_message(pointer, caption, timestamp);
+        self.send_data_message(thread, message, timestamp).await?;
+        Ok(timestamp)
+    }
+
+    /// Send a prepared `DataMessage` to a 1:1 or group thread.
+    async fn send_data_message(
+        &mut self,
+        thread: &Thread,
+        mut message: DataMessage,
+        timestamp: u64,
+    ) -> Result<(), String> {
         match from_thread(thread, &self.our_aci) {
-            Ok(PresageThread::Contact(id)) => {
-                self.manager
-                    .send_message(id, message, timestamp)
-                    .await
-                    .map_err(|e| format!("{e:?}"))?;
-            }
+            Ok(PresageThread::Contact(id)) => self
+                .manager
+                .send_message(id, message, timestamp)
+                .await
+                .map_err(|e| format!("{e:?}")),
             Ok(PresageThread::Group(key)) => {
                 message.group_v2 = Some(GroupContextV2 {
                     master_key: Some(key.to_vec()),
@@ -240,11 +279,10 @@ impl Session {
                 self.manager
                     .send_message_to_group(&key, message, timestamp)
                     .await
-                    .map_err(|e| format!("{e:?}"))?;
+                    .map_err(|e| format!("{e:?}"))
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => Err(e.to_string()),
         }
-        Ok(timestamp)
     }
 }
 
@@ -409,8 +447,22 @@ async fn async_main(
                             }
                         }
                     }
-                    Command::SendReaction { .. } => {}   // M5
-                    Command::SendAttachment { .. } => {} // M4 step 3
+                    Command::SendReaction { .. } => {} // M5
+                    Command::SendAttachment {
+                        thread,
+                        path,
+                        caption,
+                    } => match session.send_attachment(&thread, &path, caption).await {
+                        Ok(sent_at) => match session.sent_message_event(&thread, sent_at).await {
+                            Some(message) => {
+                                let _ = event_tx.send(Event::Message(message));
+                            }
+                            None => tracing_like_error("attachment echo not found in store"),
+                        },
+                        Err(e) => {
+                            let _ = event_tx.send(Event::Error(format!("send attachment: {e}")));
+                        }
+                    },
                     Command::DownloadAttachment {
                         thread,
                         message_id,
