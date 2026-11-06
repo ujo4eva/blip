@@ -49,7 +49,11 @@ Steps 1–2 merged. What remains is the send path, the UI, and demo parity.
 ## What presage gives us
 
 Verified by reading the pinned dependency
-(`presage` rev `32ffc65`, `libsignal-service` rev `fb92b13`):
+(`presage` rev `32ffc65`, `libsignal-service` rev `fb92b13`), and unchanged
+at the current pin (`presage` `4b81740`, `libsignal-service` `7a75267`). The
+older pin cannot upload at all: Signal-Server now rejects an upload-form
+request without a positive `uploadLength`, which `7a75267` is the first to
+send.
 
 **Upload** — `Manager::upload_attachment`:
 
