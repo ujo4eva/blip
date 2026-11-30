@@ -9,6 +9,8 @@ repository.workspace = true
 [dependencies]
 blip-core = { path = "../core" }
 eframe = "0.33"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+rfd = "0.17"
 tokio = { workspace = true }
 
 [[bin]]

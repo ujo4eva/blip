@@ -6,3 +6,4 @@ debug/
 *.db-wal
 *.png
 blip.log
+!core/assets/*.png

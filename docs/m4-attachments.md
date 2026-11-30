@@ -1,8 +1,8 @@
 # M4 — Attachments
 
 - **Status:** in progress — steps 1 (model + normalization, #3), 2
-  (download path, #4) and 3 (send path, verified on a real phone) are
-  merged; UI and demo parity remain
+  (download path, #4) and 3 (send path, verified on a real phone, #7) are
+  merged; steps 4 (UI) and 5 (demo parity) are in review
 - **Depends on:** [ADR 0001](adr/0001-core-app-boundary.md)
 - **Milestone:** M4 on the README roadmap
 
@@ -28,7 +28,8 @@ Explicitly **not** in this milestone, so the scope is falsifiable:
 
 ## Current state
 
-Steps 1–3 merged. What remains is the UI and demo parity.
+Steps 1–3 merged; 4 and 5 in review. What remains after them is the
+acceptance pass on a linked device.
 
 - Done: `model::Attachment` exists on `Message.attachments`;
   `content_attachments` / `content_pointers` surface pointers from both
@@ -53,8 +54,22 @@ Steps 1–3 merged. What remains is the UI and demo parity.
   send_attachment -- "<chat title>" <file> [caption]` sends through the real
   `SignalCore` command path and waits for a receipt (no arguments lists the
   chats).
-- Still missing: nothing in the UI sends, requests a download, or renders
-  `local_path`; `demo::sample_messages` has no attachment message.
+- Done (UI, step 4): bubbles draw an image inline once its bytes are local
+  and decodable (`app/src/attachment_view.rs`: decoded off the UI thread,
+  bounded to 512 px, one texture per path), otherwise a file tile with
+  name, size, and a Download button that shows a spinner until
+  `AttachmentReady`. 📎 opens the `rfd` portal dialog off-thread and stages
+  the file as a chip; the draft becomes the caption. History replay fills
+  `local_path` from the cache (`fill_cached_paths`), and a successful send
+  copies the file into the cache under its new digest
+  (`copy_into_cache`), so images survive restarts and our own render at
+  once.
+- Done (demo parity, step 5): `demo::sample_messages` has a captioned
+  inbound photo, a caption-less outgoing photo, and an undownloaded PDF,
+  from a 1.4 KB embedded PNG (`core/assets/demo-photo.png`).
+- Resolved: a failed download now emits `Event::AttachmentFailed` keyed on
+  (thread, message_id, digest), so only the clicked button is re-enabled;
+  other in-flight downloads keep their spinner.
 
 ## What presage gives us
 
@@ -192,7 +207,7 @@ has ever received".
 
 ```rust
 Command::DownloadAttachment { thread, message_id, digest }
-Event::AttachmentReady { thread, message_id, digest, path }   // or Event::Error
+Event::AttachmentReady { thread, message_id, digest, path }   // or Event::AttachmentFailed
 ```
 
 Keying on `(thread, message_id, digest)` rather than an index means a redraw,
@@ -299,7 +314,7 @@ Each step is independently shippable and leaves `main` green.
 - A caption renders as the message body; a caption-less attachment renders
   as an attachment-only bubble.
 - An image over `MAX_ATTACHMENT_BYTES` is rejected without being read into
-  memory, and the failure surfaces as `Event::Error`.
+  memory, and the failure surfaces as `Event::AttachmentFailed`.
 - A file (non-image) renders as a labelled tile, not a broken image.
 - `--demo` shows an attachment without a linked account.
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets

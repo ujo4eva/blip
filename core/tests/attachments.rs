@@ -18,8 +18,9 @@
 mod common;
 
 use blip_core::attachments::{
-    attachment_message, attachment_spec, cache_path, content_type_for, find_pointer, is_cached,
-    read_for_upload, validate_digest, write_cached, AttachmentError, MAX_ATTACHMENT_BYTES,
+    attachment_message, attachment_spec, cache_path, content_type_for, copy_into_cache,
+    fill_cached_paths, find_pointer, is_cached, read_for_upload, validate_digest, write_cached,
+    AttachmentError, MAX_ATTACHMENT_BYTES,
 };
 use blip_core::model::Thread;
 use blip_core::{message_from_content, sent_message, stored_contents};
@@ -431,4 +432,60 @@ fn sent_attachment_message_normalizes_as_outgoing() {
     let message = message_from_content(&bare, OUR_ACI, None).expect("attachment-only");
     assert_eq!(message.body, "");
     assert_eq!(message.attachments.len(), 1);
+}
+
+/// A message replayed after a restart points at bytes already downloaded,
+/// and only those: an uncached attachment stays a download button.
+#[test]
+fn cached_paths_are_filled_on_replay_and_only_for_cached_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cached = "ab".repeat(32);
+    write_cached(dir.path(), &cached, b"bytes").expect("cache");
+
+    let content = data_message_attachments(
+        PEER_ACI,
+        OUR_ACI,
+        1_700_000_000_300,
+        "",
+        vec![
+            presage::libsignal_service::content::AttachmentPointer {
+                digest: Some(vec![0xab; 32]),
+                ..attachment_pointer("cached.jpg", "image/jpeg", 5)
+            },
+            attachment_pointer("not-yet.jpg", "image/jpeg", 5),
+        ],
+    );
+    let mut message = message_from_content(&content, OUR_ACI, None).expect("normalizes");
+    assert!(
+        message.attachments.iter().all(|a| a.local_path.is_none()),
+        "normalization itself stays pure"
+    );
+
+    fill_cached_paths(&mut message, dir.path());
+    assert_eq!(
+        message.attachments[0].local_path,
+        Some(dir.path().join(&cached))
+    );
+    assert_eq!(message.attachments[1].local_path, None);
+}
+
+/// After an upload the sent file is copied under its new digest, so our own
+/// photo is local; a bad digest is refused before touching the filesystem.
+#[test]
+fn a_sent_file_is_copied_into_the_cache() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("photo.png");
+    std::fs::write(&src, b"png bytes").expect("write");
+    let cache = dir.path().join("attachments");
+    let digest = "cd".repeat(32);
+
+    let path = copy_into_cache(&cache, &digest, &src).expect("copied");
+    assert_eq!(std::fs::read(&path).expect("read"), b"png bytes");
+    assert_eq!(is_cached(&cache, &digest), Some(path));
+    assert!(!cache.join(format!("{digest}.part")).exists());
+
+    assert!(matches!(
+        copy_into_cache(&cache, "../escape", &src),
+        Err(AttachmentError::InvalidDigest)
+    ));
 }

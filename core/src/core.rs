@@ -251,6 +251,16 @@ impl Session {
             .map_err(|e| format!("upload: {e:?}"))?
             .map_err(|e| format!("upload: {e}"))?;
 
+        // Seed the cache with the bytes we just sent, so the echo renders
+        // locally. Best effort: a failure here costs a later download, not
+        // the send.
+        if let Some(digest) = pointer.digest.as_deref().map(crate::messages::hex_digest) {
+            let dir = crate::attachments::attachments_dir(&data_dir());
+            if let Err(e) = crate::attachments::copy_into_cache(&dir, &digest, path) {
+                tracing_like_error(&format!("caching sent attachment: {e}"));
+            }
+        }
+
         let timestamp = now_millis();
         let message = attachment_message(pointer, caption, timestamp);
         self.send_data_message(thread, message, timestamp).await?;
@@ -481,7 +491,12 @@ async fn async_main(
                                 });
                             }
                             Err(e) => {
-                                let _ = event_tx.send(Event::Error(format!("attachment: {e}")));
+                                let _ = event_tx.send(Event::AttachmentFailed {
+                                    thread,
+                                    message_id,
+                                    digest,
+                                    error: e.to_string(),
+                                });
                             }
                         }
                     }
@@ -532,7 +547,9 @@ async fn normalize<S: ContentsStore>(
     } else {
         contact_name(&sender_aci, store).await
     };
-    if let Some(message) = message_from_content(content, our_aci, sender_name) {
+    if let Some(mut message) = message_from_content(content, our_aci, sender_name) {
+        let dir = crate::attachments::attachments_dir(&data_dir());
+        crate::attachments::fill_cached_paths(&mut message, &dir);
         events.push(Event::Message(message));
     }
     events

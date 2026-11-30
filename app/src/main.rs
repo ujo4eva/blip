@@ -1,13 +1,21 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{mpsc, Arc, Mutex},
 };
 
+use blip_core::attachments::{content_type_for, MAX_ATTACHMENT_BYTES};
+use blip_core::model::Attachment;
 use blip_core::{demo, Command, Event, Message, MessageStatus, Thread};
 use eframe::egui;
 
+mod attachment_view;
 mod bookkeeping;
 mod link_screen;
+
+use attachment_view::{
+    fit_within, is_image, tile_icon, tile_label, ThumbnailState, Thumbnails, BUBBLE_IMAGE_EDGE,
+};
 
 use bookkeeping::{
     push_message, set_attachment_path, set_status, unread_message_id, upsert_chat, ChatEntry,
@@ -50,6 +58,25 @@ struct BlipApp {
     /// Newest inbound message per thread we have already acknowledged, so we
     /// send one read receipt per new message and not one per frame.
     last_read: HashMap<Thread, u64>,
+    /// A file picked with 📎, waiting for Send. The draft becomes its caption.
+    staged: Option<PathBuf>,
+    /// The open file dialog's answer, if one is open (it runs off-thread).
+    picker: Option<mpsc::Receiver<Option<PathBuf>>>,
+    /// Downloads requested and not yet answered, so the button shows progress
+    /// and cannot be clicked twice.
+    downloading: HashSet<(Thread, u64, String)>,
+    /// Decoded images, keyed by file path.
+    thumbnails: Thumbnails,
+}
+
+/// Something a click inside the transcript asked for, applied after drawing
+/// (the transcript is drawn while `self.chats` is borrowed).
+enum TranscriptAction {
+    Download {
+        thread: Thread,
+        message_id: u64,
+        digest: String,
+    },
 }
 
 impl BlipApp {
@@ -76,6 +103,10 @@ impl BlipApp {
                 status: "demo mode".into(),
                 inbox: Arc::new(Mutex::new(rx)),
                 last_read: HashMap::new(),
+                staged: None,
+                picker: None,
+                downloading: HashSet::new(),
+                thumbnails: Thumbnails::default(),
             };
         }
 
@@ -89,6 +120,10 @@ impl BlipApp {
             status: "not linked".into(),
             inbox: inbox.clone(),
             last_read: HashMap::new(),
+            staged: None,
+            picker: None,
+            downloading: HashSet::new(),
+            thumbnails: Thumbnails::default(),
         };
         app.connect(cc.egui_ctx.clone(), tx);
         app
@@ -168,6 +203,18 @@ impl BlipApp {
                 path,
             } => {
                 set_attachment_path(&mut self.chats, &thread, message_id, digest.as_str(), &path);
+                self.downloading.remove(&(thread, message_id, digest));
+            }
+            Event::AttachmentFailed {
+                thread,
+                message_id,
+                digest,
+                error,
+            } => {
+                // Only the button that was clicked is re-enabled; other
+                // in-flight downloads keep their spinner.
+                self.downloading.remove(&(thread, message_id, digest));
+                self.status = format!("error: {error}");
             }
             Event::Error(e) => {
                 self.status = format!("error: {e}");
@@ -181,7 +228,8 @@ impl BlipApp {
 
     fn send_draft(&mut self) {
         let body = self.draft.trim().to_string();
-        if body.is_empty() {
+        let staged = self.staged.take();
+        if body.is_empty() && staged.is_none() {
             return;
         }
         let Some(idx) = self.selected else { return };
@@ -191,30 +239,131 @@ impl BlipApp {
 
         match &self.backend {
             Backend::Demo => {
+                // Demo mode has no network: the picked file is "sent" by
+                // pointing the bubble straight at it, which exercises the
+                // whole rendering path offline.
+                let attachments = staged
+                    .iter()
+                    .map(|path| Attachment {
+                        content_type: content_type_for(path).to_string(),
+                        file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                        size: std::fs::metadata(path)
+                            .ok()
+                            .and_then(|m| u32::try_from(m.len()).ok()),
+                        width: None,
+                        height: None,
+                        caption: None,
+                        digest: None,
+                        local_path: Some(path.clone()),
+                        flags: 0,
+                    })
+                    .collect();
                 let message = Message {
                     thread: thread.clone(),
-                    id: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis() as u64,
+                    id: blip_core::now_millis(),
                     sender_aci: None,
                     sender_name: None,
                     body,
                     outgoing: true,
                     status: Some(MessageStatus::Sent),
                     sent_at: 0,
-                    attachments: Vec::new(),
+                    attachments,
                 };
                 if let Some(entry) = self.chats.get_mut(idx) {
                     entry.messages.push(message);
                 }
             }
-            Backend::Live { commands } => {
-                let _ = commands.send(Command::SendText { thread, body });
-            }
+            Backend::Live { commands } => match staged {
+                Some(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    // Uploads take a while; the echo replaces this status.
+                    self.status = format!("sending {name}…");
+                    let caption = (!body.is_empty()).then_some(body);
+                    let _ = commands.send(Command::SendAttachment {
+                        thread,
+                        path,
+                        caption,
+                    });
+                }
+                None => {
+                    let _ = commands.send(Command::SendText { thread, body });
+                }
+            },
             Backend::Unlinked => {}
         }
         self.draft.clear();
+    }
+
+    /// Open the native file dialog on a worker thread: `rfd`'s portal
+    /// dialog blocks, and the window must keep repainting meanwhile.
+    fn open_picker(&mut self, ctx: &egui::Context) {
+        if self.picker.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("blip-picker".into())
+            .spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Attach a file")
+                    .pick_file();
+                let _ = tx.send(picked);
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.picker = Some(rx),
+            Err(e) => self.status = format!("error: file dialog: {e}"),
+        }
+    }
+
+    /// Collect the file dialog's answer, if it has one, and stage it.
+    fn pump_picker(&mut self) {
+        let Some(rx) = &self.picker else { return };
+        let picked = match rx.try_recv() {
+            Ok(picked) => picked,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.picker = None;
+        let Some(path) = picked else { return };
+        // The core enforces the cap too; checking here says so at once
+        // instead of after a send attempt.
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+                self.status = format!(
+                    "error: {} is over the 100 MiB attachment limit",
+                    path.display()
+                );
+            }
+            Ok(_) => self.staged = Some(path),
+            Err(e) => self.status = format!("error: {}: {e}", path.display()),
+        }
+    }
+
+    fn apply(&mut self, action: TranscriptAction) {
+        match action {
+            TranscriptAction::Download {
+                thread,
+                message_id,
+                digest,
+            } => {
+                let Backend::Live { commands } = &self.backend else {
+                    return;
+                };
+                let key = (thread.clone(), message_id, digest.clone());
+                if self.downloading.insert(key) {
+                    let _ = commands.send(Command::DownloadAttachment {
+                        thread,
+                        message_id,
+                        digest,
+                    });
+                }
+            }
+        }
     }
 
     /// The thread currently on screen, if any.
@@ -250,6 +399,8 @@ impl BlipApp {
 impl eframe::App for BlipApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
+        self.pump_picker();
+        self.thumbnails.pump(ctx);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -270,6 +421,9 @@ impl BlipApp {
         // The click is collected here and applied afterwards: the loop below
         // borrows `self.chats` while `mark_read` needs all of `self`.
         let mut clicked: Option<usize> = None;
+        // A horizontal layout only offers its children one row of height,
+        // so the thread column is given the panel's full height explicitly.
+        let height = ui.available_height();
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 egui::Vec2::new(220.0, ui.available_height()),
@@ -289,7 +443,11 @@ impl BlipApp {
                 },
             );
             ui.separator();
-            self.show_thread(ui);
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(ui.available_width(), height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| self.show_thread(ui),
+            );
         });
         if let Some(idx) = clicked {
             self.selected = Some(idx);
@@ -303,70 +461,216 @@ impl BlipApp {
             ui.label("Select a chat");
             return;
         };
+        let mut actions = Vec::new();
         ui.vertical(|ui| {
             if let Some(chat) = self.chats.get(idx) {
                 ui.heading(&chat.title);
             }
             ui.separator();
-            if let Some(chat) = self.chats.get(idx) {
-                let rows: Vec<(bool, String, Option<MessageStatus>)> = chat
-                    .messages
-                    .iter()
-                    .map(|m| {
-                        let body = match &m.sender_name {
-                            Some(name) => format!("{name}: {}", m.body),
-                            None => m.body.clone(),
-                        };
-                        // Receipts only apply to our own sends.
-                        let status = m.status.filter(|_| m.outgoing);
-                        let text = match status {
-                            Some(status) => format!("{body} {}", status.glyph()),
-                            None => body,
-                        };
-                        (m.outgoing, text, status)
-                    })
-                    .collect();
+            // Disjoint borrows: the transcript reads `chats` while the
+            // thumbnail cache fills in.
+            let Self {
+                chats,
+                thumbnails,
+                downloading,
+                backend,
+                ..
+            } = self;
+            let can_download = matches!(backend, Backend::Live { .. });
+            // Leave room for the composer (one row, two with a staged file).
+            let composer = if self.staged.is_some() { 64.0 } else { 36.0 };
+            let transcript_height = (ui.available_height() - composer).max(80.0);
+            if let Some(chat) = chats.get(idx) {
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .max_height(transcript_height)
                     .show(ui, |ui| {
-                        for (outgoing, text, status) in rows {
-                            if outgoing {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::TOP),
-                                    |ui| {
-                                        let mut label = egui::RichText::new(text)
-                                            .background_color(ui.visuals().faint_bg_color);
-                                        if status == Some(MessageStatus::Read) {
-                                            label = label.color(egui::Color32::LIGHT_BLUE);
-                                        }
-                                        ui.label(label);
-                                    },
-                                );
+                        ui.set_width(ui.available_width());
+                        for message in &chat.messages {
+                            // Top-down, aligned to our side: a right-to-left
+                            // row would stretch the bubble across the width.
+                            let layout = egui::Layout::top_down(if message.outgoing {
+                                egui::Align::Max
                             } else {
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::TOP),
-                                    |ui| {
-                                        ui.label(text);
-                                    },
+                                egui::Align::Min
+                            });
+                            ui.with_layout(layout, |ui| {
+                                show_bubble(
+                                    ui,
+                                    message,
+                                    thumbnails,
+                                    downloading,
+                                    can_download,
+                                    &mut actions,
                                 );
-                            }
+                            });
                         }
                     });
             }
             ui.separator();
+            self.show_composer(ui);
+        });
+        for action in actions {
+            self.apply(action);
+        }
+    }
+
+    fn show_composer(&mut self, ui: &mut egui::Ui) {
+        if let Some(path) = &self.staged {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let mut unstage = false;
             ui.horizontal(|ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.draft)
-                        .hint_text("Type a message")
-                        .desired_width(ui.available_width() - 80.0),
-                );
-                let send = ui.add_enabled(!self.draft.is_empty(), egui::Button::new("Send"));
-                let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if send.clicked() || (enter && !self.draft.is_empty()) {
-                    self.send_draft();
-                    response.request_focus();
-                }
+                ui.label(format!("{} {name}", tile_icon(content_type_for(path))));
+                ui.label(egui::RichText::new("the message becomes its caption").weak());
+                unstage = ui.small_button("✕").on_hover_text("Remove").clicked();
             });
+            if unstage {
+                self.staged = None;
+            }
+        }
+        ui.horizontal(|ui| {
+            let attach = ui
+                .add_enabled(self.picker.is_none(), egui::Button::new("📎"))
+                .on_hover_text("Attach a file");
+            if attach.clicked() {
+                self.open_picker(ui.ctx());
+            }
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.draft)
+                    .hint_text(if self.staged.is_some() {
+                        "Add a caption"
+                    } else {
+                        "Type a message"
+                    })
+                    .desired_width(ui.available_width() - 80.0),
+            );
+            let ready = !self.draft.trim().is_empty() || self.staged.is_some();
+            let send = ui.add_enabled(ready, egui::Button::new("Send"));
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if send.clicked() || (enter && ready) {
+                self.send_draft();
+                response.request_focus();
+            }
         });
     }
+}
+
+/// One message: sender, attachments, body, and the receipt glyph.
+fn show_bubble(
+    ui: &mut egui::Ui,
+    message: &Message,
+    thumbnails: &mut Thumbnails,
+    downloading: &HashSet<(Thread, u64, String)>,
+    can_download: bool,
+    actions: &mut Vec<TranscriptAction>,
+) {
+    // Receipts only apply to our own sends.
+    let status = message.status.filter(|_| message.outgoing);
+    let fill = if message.outgoing {
+        ui.visuals().faint_bg_color
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .corner_radius(4.0)
+        // The frame inherits the side-aligned layout, so it hugs its content.
+        .show(ui, |ui| {
+            if let Some(name) = &message.sender_name {
+                ui.label(egui::RichText::new(name).strong());
+            }
+            for attachment in &message.attachments {
+                show_attachment(
+                    ui,
+                    message,
+                    attachment,
+                    thumbnails,
+                    downloading,
+                    can_download,
+                    actions,
+                );
+            }
+            let mut text = message.body.clone();
+            if let Some(status) = status {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(status.glyph());
+            }
+            if !text.is_empty() {
+                let mut label = egui::RichText::new(text);
+                if status == Some(MessageStatus::Read) {
+                    label = label.color(egui::Color32::LIGHT_BLUE);
+                }
+                ui.label(label);
+            }
+        });
+}
+
+/// An image inline once its bytes are local and decodable; otherwise a file
+/// tile with a download button while there is something to download.
+fn show_attachment(
+    ui: &mut egui::Ui,
+    message: &Message,
+    attachment: &Attachment,
+    thumbnails: &mut Thumbnails,
+    downloading: &HashSet<(Thread, u64, String)>,
+    can_download: bool,
+    actions: &mut Vec<TranscriptAction>,
+) {
+    if let Some(path) = &attachment.local_path {
+        if is_image(&attachment.content_type) {
+            match thumbnails.get(ui.ctx(), path) {
+                ThumbnailState::Ready(texture) => {
+                    let size = fit_within(texture.size_vec2(), BUBBLE_IMAGE_EDGE);
+                    ui.add(egui::Image::new((texture.id(), size)))
+                        .on_hover_text(tile_label(attachment));
+                    return;
+                }
+                ThumbnailState::Decoding => {
+                    ui.spinner();
+                    return;
+                }
+                // Not decodable after all: fall through to a tile.
+                ThumbnailState::Failed => {}
+            }
+        }
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(format!(
+            "{} {}",
+            tile_icon(&attachment.content_type),
+            tile_label(attachment)
+        ));
+        if attachment.local_path.is_some() {
+            ui.label(egui::RichText::new("saved").weak()).on_hover_text(
+                attachment
+                    .local_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            );
+            return;
+        }
+        let Some(digest) = attachment.digest.clone() else {
+            return;
+        };
+        let key = (message.thread.clone(), message.id, digest);
+        if downloading.contains(&key) {
+            ui.spinner();
+        } else if can_download && ui.small_button("Download").clicked() {
+            let (thread, message_id, digest) = key;
+            actions.push(TranscriptAction::Download {
+                thread,
+                message_id,
+                digest,
+            });
+        }
+    });
 }

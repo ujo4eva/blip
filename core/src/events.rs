@@ -31,6 +31,15 @@ pub enum Event {
         /// Where the plaintext now lives in the cache.
         path: PathBuf,
     },
+    /// A requested attachment failed to download/decrypt/verify, keyed so the
+    /// UI can re-enable only the button that was clicked.
+    AttachmentFailed {
+        thread: Thread,
+        message_id: u64,
+        /// Hex SHA-256 of the ciphertext, as requested.
+        digest: String,
+        error: String,
+    },
     /// A linkable QR code is available during provisioning.
     QrCode {
         url: String,
