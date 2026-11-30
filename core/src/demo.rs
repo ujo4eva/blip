@@ -1,4 +1,53 @@
-use crate::model::{Chat, Message, MessageStatus, Thread};
+use std::path::PathBuf;
+
+use crate::model::{Attachment, Chat, Message, MessageStatus, Thread};
+
+/// A small PNG for demo attachments (a flat sunset, 1.4 KB). Embedded so
+/// `--demo` renders an inline image with no linked account and no network.
+pub const SAMPLE_PHOTO_PNG: &[u8] = include_bytes!("../assets/demo-photo.png");
+
+/// Write [`SAMPLE_PHOTO_PNG`] to a temp file once and return its path, so a
+/// demo attachment can point at real bytes the way a downloaded one does.
+/// `None` if the temp dir is unwritable; the bubble then shows a file tile.
+pub fn sample_photo_path() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join("blip-demo");
+    let path = dir.join("sunset.png");
+    if !path.is_file() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, SAMPLE_PHOTO_PNG).ok()?;
+    }
+    Some(path)
+}
+
+/// A demo photo, already "downloaded": it renders inline.
+fn sample_photo() -> Attachment {
+    Attachment {
+        content_type: "image/png".into(),
+        file_name: Some("sunset.png".into()),
+        size: Some(SAMPLE_PHOTO_PNG.len() as u32),
+        width: Some(480),
+        height: Some(320),
+        caption: None,
+        digest: Some("5a".repeat(32)),
+        local_path: sample_photo_path(),
+        flags: 0,
+    }
+}
+
+/// A demo document not downloaded yet: it renders as a file tile.
+fn sample_document() -> Attachment {
+    Attachment {
+        content_type: "application/pdf".into(),
+        file_name: Some("punch-card-diagrams.pdf".into()),
+        size: Some(2_411_520),
+        width: None,
+        height: None,
+        caption: None,
+        digest: Some("d0".repeat(32)),
+        local_path: None,
+        flags: 0,
+    }
+}
 
 pub fn sample_chats() -> Vec<Chat> {
     vec![
@@ -45,6 +94,17 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 sent_at: 1_060,
                 attachments: Vec::new(),
             },
+            Message {
+                thread: thread.clone(),
+                id: 3,
+                status: Some(MessageStatus::Sent),
+                sender_aci: None,
+                sender_name: None,
+                body: String::new(),
+                outgoing: true,
+                sent_at: 1_120,
+                attachments: vec![sample_photo()],
+            },
         ],
         Thread::Contact(_) => vec![
             Message {
@@ -69,6 +129,17 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 sent_at: 1_060,
                 attachments: Vec::new(),
             },
+            Message {
+                thread: thread.clone(),
+                id: 12,
+                status: None,
+                sender_aci: Some("ada".into()),
+                sender_name: Some("Ada".into()),
+                body: "The view from the workshop tonight.".into(),
+                outgoing: false,
+                sent_at: 1_120,
+                attachments: vec![sample_photo()],
+            },
         ],
         Thread::Group(_) => vec![
             Message {
@@ -81,6 +152,17 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: false,
                 sent_at: 2_000,
                 attachments: Vec::new(),
+            },
+            Message {
+                thread: thread.clone(),
+                id: 22,
+                status: None,
+                sender_aci: Some("charles".into()),
+                sender_name: Some("Charles".into()),
+                body: String::new(),
+                outgoing: false,
+                sent_at: 2_030,
+                attachments: vec![sample_document()],
             },
             Message {
                 thread: thread.clone(),

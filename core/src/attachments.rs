@@ -27,7 +27,7 @@ use presage::proto::DataMessage;
 use presage::store::{ContentExt, ContentsStore};
 
 use crate::messages::{content_pointers, hex_digest};
-use crate::model::Thread;
+use crate::model::{Message, Thread};
 use crate::store::stored_contents;
 
 /// Largest attachment we will send, in bytes (M4 spec, decision 3).
@@ -121,6 +121,37 @@ pub fn write_cached(dir: &Path, digest: &str, bytes: &[u8]) -> Result<PathBuf, A
     fs::write(&part, bytes).map_err(AttachmentError::Io)?;
     fs::rename(&part, &path).map_err(AttachmentError::Io)?;
     Ok(path)
+}
+
+/// Copy a local file into the cache under `digest`, atomically.
+///
+/// Used after a successful upload: the server-side digest is only known
+/// once the pointer comes back, and the plaintext is still on disk at the
+/// path we sent from. Caching it means our own photo renders at once
+/// instead of waiting for a download of bytes we already have.
+pub fn copy_into_cache(dir: &Path, digest: &str, src: &Path) -> Result<PathBuf, AttachmentError> {
+    let path = cache_path(dir, digest)?;
+    fs::create_dir_all(dir).map_err(AttachmentError::Io)?;
+    let part = dir.join(format!("{digest}.part"));
+    fs::copy(src, &part).map_err(AttachmentError::Io)?;
+    fs::rename(&part, &path).map_err(AttachmentError::Io)?;
+    Ok(path)
+}
+
+/// Point each attachment at its cached file, when there is one.
+///
+/// Normalization is pure and always yields `local_path: None`; this is the
+/// impure step after it, so a photo downloaded in an earlier session renders
+/// after a restart without being asked for again. It only looks, never
+/// fetches (decision 4).
+pub fn fill_cached_paths(message: &mut Message, dir: &Path) {
+    for attachment in &mut message.attachments {
+        if attachment.local_path.is_none() {
+            if let Some(digest) = attachment.digest.as_deref() {
+                attachment.local_path = is_cached(dir, digest);
+            }
+        }
+    }
 }
 
 /// The stored protocol pointer for `(thread, message_id, digest)`, with its
