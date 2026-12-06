@@ -138,8 +138,10 @@ impl Session {
     /// send timestamp, with a short retry in case the save lands late.
     async fn sent_message_event(&self, thread: &Thread, sent_at: u64) -> Option<Message> {
         let store = self.manager.store();
+        let dir = crate::attachments::attachments_dir(&data_dir());
         for _ in 0..3 {
-            if let Some(message) = sent_message(store, thread, sent_at, &self.our_aci).await {
+            if let Some(mut message) = sent_message(store, thread, sent_at, &self.our_aci).await {
+                crate::attachments::fill_cached_paths(&mut message, &dir);
                 return Some(message);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
