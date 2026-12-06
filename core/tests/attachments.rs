@@ -414,6 +414,7 @@ fn sent_attachment_message_normalizes_as_outgoing() {
     };
 
     let message = message_from_content(&content, OUR_ACI, None).expect("normalizes");
+    assert_eq!(message.thread, Thread::Contact(PEER_ACI.into()));
     assert!(message.outgoing);
     assert_eq!(message.id, sent_at);
     assert_eq!(message.body, "hi");
@@ -430,6 +431,7 @@ fn sent_attachment_message_normalizes_as_outgoing() {
         body: ContentBody::DataMessage(attachment_message(pointer, None, sent_at + 1)),
     };
     let message = message_from_content(&bare, OUR_ACI, None).expect("attachment-only");
+    assert_eq!(message.thread, Thread::Contact(PEER_ACI.into()));
     assert_eq!(message.body, "");
     assert_eq!(message.attachments.len(), 1);
 }

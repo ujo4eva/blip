@@ -180,6 +180,9 @@ impl BlipApp {
             }
             Event::Message(message) => {
                 let thread = message.thread.clone();
+                if message.outgoing && self.status.starts_with("sending ") {
+                    self.status = "synced".into();
+                }
                 push_message(&mut self.chats, message);
                 // A new message in the open chat is read by definition.
                 if self.selected_thread() == Some(&thread) {

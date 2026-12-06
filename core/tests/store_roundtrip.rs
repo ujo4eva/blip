@@ -10,7 +10,7 @@ mod common;
 use std::ops::Bound;
 
 use blip_core::model::Thread;
-use blip_core::{sent_message, stored_contents};
+use blip_core::{message_from_content, sent_message, stored_contents};
 use presage::store::{ContentExt, ContentsStore};
 
 use common::{data_message, presage_thread, sync_sent, TempStore, OUR_ACI, PEER_ACI};
@@ -145,4 +145,47 @@ async fn note_to_self_history_is_readable() {
     assert!(stored_contents(store, &Thread::NoteToSelf, "")
         .await
         .is_none());
+}
+
+/// Bug: `presage::Manager::send_message` saves our outgoing 1:1 `DataMessage`
+/// under `Thread::Contact(recipient)` with `sender = OUR_ACI` and
+/// `destination = PEER_ACI`, but `presage::store::Thread::try_from(&Content)`
+/// falls through to `metadata.sender`. On restart, history replay dropped the
+/// message into Note to Self instead of the 1:1 chat.
+#[tokio::test]
+async fn outgoing_1on1_data_message_replays_into_contact_thread() {
+    let temp = TempStore::open().await;
+    let store = &temp.store;
+    let peer_thread = presage_thread(PEER_ACI);
+    let self_thread = presage_thread(OUR_ACI);
+
+    store
+        .save_message(
+            &peer_thread,
+            data_message(OUR_ACI, PEER_ACI, 1_700_000_000_001, "sent to peer"),
+        )
+        .await
+        .expect("save outgoing 1:1");
+    store
+        .save_message(
+            &self_thread,
+            data_message(OUR_ACI, OUR_ACI, 1_700_000_000_002, "note to self"),
+        )
+        .await
+        .expect("save note to self");
+
+    let peer_contents = stored_contents(store, &Thread::Contact(PEER_ACI.into()), OUR_ACI)
+        .await
+        .expect("read peer thread");
+    let replayed = message_from_content(&peer_contents[0], OUR_ACI, None).expect("normalizes");
+    assert_eq!(replayed.thread, Thread::Contact(PEER_ACI.into()));
+    assert!(replayed.outgoing);
+    assert_eq!(replayed.body, "sent to peer");
+
+    let self_contents = stored_contents(store, &Thread::NoteToSelf, OUR_ACI)
+        .await
+        .expect("read note to self");
+    let note = message_from_content(&self_contents[0], OUR_ACI, None).expect("normalizes");
+    assert_eq!(note.thread, Thread::NoteToSelf);
+    assert!(note.outgoing);
 }

@@ -90,8 +90,22 @@ pub fn message_from_content(
     our_aci: &str,
     sender_name: Option<String>,
 ) -> Option<Message> {
-    let thread = to_thread(&PresageThread::try_from(content).ok()?, our_aci);
     let sender_aci = content.metadata.sender.service_id_string();
+    let outgoing = sender_aci == our_aci;
+    let presage_thread = match PresageThread::try_from(content).ok()? {
+        // presage::Manager::send_message saves our outgoing 1:1 DataMessage
+        // under Thread::Contact(recipient) via override_thread, while
+        // PresageThread::try_from falls through to metadata.sender (our ACI).
+        // Without this, every 1:1 message sent from blip replays into Note
+        // to Self after a restart.
+        PresageThread::Contact(_)
+            if outgoing && matches!(content.body, ContentBody::DataMessage(_)) =>
+        {
+            PresageThread::Contact(content.metadata.destination)
+        }
+        other => other,
+    };
+    let thread = to_thread(&presage_thread, our_aci);
 
     let body = content_body(content).unwrap_or_default();
     let attachment_list = content_attachments(content);
@@ -101,7 +115,6 @@ pub fn message_from_content(
         return None;
     }
 
-    let outgoing = sender_aci == our_aci;
     let sent_at = content.timestamp();
 
     Some(Message {
