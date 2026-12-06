@@ -1,8 +1,9 @@
 # M4 — Attachments
 
-- **Status:** in progress — steps 1 (model + normalization, #3), 2
-  (download path, #4) and 3 (send path, verified on a real phone, #7) are
-  merged; steps 4 (UI) and 5 (demo parity) are in review
+- **Status:** completed (2026-12-06) — steps 1 (model + normalization, #3), 2
+  (download path, #4), 3 (send path + presage bump, #5, #7), 4–5 (UI + demo
+  parity, #9), and live acceptance fixes (#10) are merged and verified on a
+  linked device
 - **Depends on:** [ADR 0001](adr/0001-core-app-boundary.md)
 - **Milestone:** M4 on the README roadmap
 
@@ -28,8 +29,8 @@ Explicitly **not** in this milestone, so the scope is falsifiable:
 
 ## Current state
 
-Steps 1–3 merged; 4 and 5 in review. What remains after them is the
-acceptance pass on a linked device.
+All five implementation steps and the live linked-device acceptance pass are
+complete (#3, #4, #5, #7, #9, #10).
 
 - Done: `model::Attachment` exists on `Message.attachments`;
   `content_attachments` / `content_pointers` surface pointers from both
@@ -70,6 +71,12 @@ acceptance pass on a linked device.
 - Resolved: a failed download now emits `Event::AttachmentFailed` keyed on
   (thread, message_id, digest), so only the clicked button is re-enabled;
   other in-flight downloads keep their spinner.
+- Done (live acceptance pass, #10): verified inbound photo download, 1:1
+  outbound photo + caption, group outbound photo, non-image PDF send, and
+  restart persistence on a linked device. The restart check caught that
+  `PresageThread::try_from` mapped outgoing 1:1 `DataMessage`s to Note to Self
+  instead of `metadata.destination`, and that `sent_message_event` omitted
+  `fill_cached_paths`; both are fixed and regression-tested.
 
 ## What presage gives us
 
@@ -270,18 +277,31 @@ Ordered by how likely they are to cost time.
    omitting it may mean the peer receives a message with a pointer it does not
    render. **Do this before writing UI code:** send a real attachment to a real
    phone and confirm it appears. Budget a day, not an afternoon.
-2. **History and attachments.** Does the presage SQLite store persist
-   `DataMessage.attachments` so that a later `stored_contents` replay still
-   sees them, or does it strip them? Verify with `store_roundtrip.rs` before
-   relying on lazy download for old messages — if they are stripped, old
-   attachments become un-downloadable and Decision 4 needs a caveat.
-3. **Group attachments.** `send_message_to_group` takes the same `DataMessage`,
-   so the shape works, but group attachment quotas and dimensions have not
-   been tested. If group sending proves flaky, ship M4 for 1:1 and say so.
-4. **Mirrored sends from our own phone.** When the primary device sends a
-   photo, we get a `SynchronizeMessage::Sent`. `content_body` handles that
-   variant for text; the attachment equivalent needs the same treatment or
-   photos sent from the phone will be invisible in our transcript.
+2. **Resolved (#4): `DataMessage.attachments` survive SQLite store replay.**
+   Proven by `attachment_pointers_survive_a_store_roundtrip` in
+   `core/tests/attachments.rs` and confirmed live across app restarts.
+   (Live restart testing also surfaced #10: `PresageThread::try_from` ignored
+   `metadata.destination` for outgoing 1:1 `DataMessage`s, fixed in
+   `message_from_content`.) Original note: **History and attachments.** Does
+   the presage SQLite store persist `DataMessage.attachments` so that a later
+   `stored_contents` replay still sees them, or does it strip them? Verify with
+   `store_roundtrip.rs` before relying on lazy download for old messages — if
+   they are stripped, old attachments become un-downloadable and Decision 4
+   needs a caveat.
+3. **Resolved (2026-12-06): group attachments work live.** A photo sent to a
+   group chat from blip appeared on other linked/primary devices and survived
+   app restart. Original note: **Group attachments.** `send_message_to_group`
+   takes the same `DataMessage`, so the shape works, but group attachment
+   quotas and dimensions have not been tested. If group sending proves flaky,
+   ship M4 for 1:1 and say so.
+4. **Resolved (#3): mirrored sends normalize outgoing attachments.**
+   `content_pointers` extracts pointers from `SynchronizeMessage::Sent`'s inner
+   `DataMessage`, covered by `mirrored_sent_attachments_normalize_outgoing` in
+   `core/tests/attachments.rs`. Original note: **Mirrored sends from our own
+   phone.** When the primary device sends a photo, we get a
+   `SynchronizeMessage::Sent`. `content_body` handles that variant for text;
+   the attachment equivalent needs the same treatment or photos sent from the
+   phone will be invisible in our transcript.
 
 ## Implementation order
 
@@ -314,7 +334,8 @@ Each step is independently shippable and leaves `main` green.
 - A caption renders as the message body; a caption-less attachment renders
   as an attachment-only bubble.
 - An image over `MAX_ATTACHMENT_BYTES` is rejected without being read into
-  memory, and the failure surfaces as `Event::AttachmentFailed`.
+  memory (checked on pick in the UI and via `read_for_upload` → `Event::Error`
+  in core; download failures surface as `Event::AttachmentFailed`).
 - A file (non-image) renders as a labelled tile, not a broken image.
 - `--demo` shows an attachment without a linked account.
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
