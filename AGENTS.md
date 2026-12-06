@@ -72,12 +72,9 @@ in the PR instead of faking it.
 
 ## Where things stand
 
-- Roadmap: the checklist in `README.md`. M0–M3 done.
-- Next: **M4 — attachments**, spec at `docs/m4-attachments.md`. Follow its
-  implementation order; note the open risks at the top — risk #1 (the
-  `DataMessage.flags` attachment bit) must be verified against a real phone
-  before the send path is trusted, and that verification is not something an
-  agent can do.
+- Roadmap: the checklist in `README.md`. M0–M4 done.
+- Next: **M5 — reactions + groups** (spec not yet written; follow the spec-first
+  pattern in `docs/m4-attachments.md` before coding).
 - Known protocol limitations (no history backfill, receipts 1:1 only) are in
   the README; do not plan around fixing them here — they are upstream.
 
@@ -91,3 +88,7 @@ in the PR instead of faking it.
   `tests/regression.rs::stream_loop_*`.
 - Don't add `egui_extras` image loaders — eframe 0.33 doesn't re-export it;
   use `image` + `ColorImage::from_bytes` (see the M4 spec, decision 7).
+- `presage::store::Thread::try_from(&Content)` falls through to
+  `metadata.sender` for outgoing 1:1 `DataMessage`s (it only knows the
+  recipient via `override_thread` on save). `message_from_content` resolves
+  them from `metadata.destination`; tested in `tests/store_roundtrip.rs`.

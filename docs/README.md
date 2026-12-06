@@ -22,7 +22,7 @@ up front.
 
 | Milestone | Spec | Status |
 | --- | --- | --- |
-| M4 — attachments | [m4-attachments.md](m4-attachments.md) | proposed |
+| M4 — attachments | [m4-attachments.md](m4-attachments.md) | completed |
 
 ## Conventions
 
