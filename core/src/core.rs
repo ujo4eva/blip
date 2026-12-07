@@ -18,7 +18,8 @@ use crate::reactions::reaction_from_content;
 use crate::receipts::receipt_statuses;
 use crate::store::{
     chat_list_from_store, content_has_group_context, display_name, from_thread, group_revision,
-    last_inbound_message_id, sent_message, short_aci, stored_contents,
+    last_inbound_message_id, profile_display_name, sent_message, short_aci, stored_contents,
+    uncached_profile_targets,
 };
 use crate::stream::run_stream_loop;
 
@@ -393,6 +394,15 @@ async fn async_main(
     let stream_events = event_tx.clone();
 
     let local = tokio::task::LocalSet::new();
+    // Hydrate Signal profile names for Signal Connections and group members
+    // not saved in the address book. Cached permanently in SQLite once fetched.
+    let hydrate_manager = session.manager.clone();
+    let hydrate_aci = session.our_aci.clone();
+    let hydrate_events = event_tx.clone();
+    let hydrate_task = local.spawn_local(async move {
+        hydrate_profiles(hydrate_manager, hydrate_aci, hydrate_events).await;
+    });
+
     let command_task = local.spawn_local(async move {
         let store = stream_manager.store().clone();
         run_stream_loop(
@@ -544,6 +554,33 @@ async fn async_main(
         .await;
 
     command_task.abort();
+    hydrate_task.abort();
+}
+
+/// Fetch and cache Signal profiles for contacts and group members that have a
+/// `ProfileKey` but no saved contact name or cached profile yet, then refresh
+/// `Event::Chats` if any profile yielded a display name.
+async fn hydrate_profiles(
+    mut manager: Manager<SqliteStore, Registered>,
+    our_aci: String,
+    event_tx: mpsc::Sender<Event>,
+) {
+    let targets = uncached_profile_targets(manager.store(), &our_aci).await;
+    if targets.is_empty() {
+        return;
+    }
+    let mut resolved_any = false;
+    for (aci, key) in targets {
+        if let Ok(profile) = manager.retrieve_profile_by_uuid(aci, key).await {
+            if profile_display_name(&profile).is_some() {
+                resolved_any = true;
+            }
+        }
+    }
+    if resolved_any {
+        let chats = chat_list_from_store(manager.store(), &our_aci).await;
+        let _ = event_tx.send(Event::Chats(chats));
+    }
 }
 
 async fn drain_until_shutdown(mut command_rx: tokio::sync::mpsc::UnboundedReceiver<Command>) {

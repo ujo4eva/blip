@@ -5,11 +5,13 @@
 //! real `SqliteStore` without a registered session (see `tests/store_roundtrip.rs`).
 //! The chat-list snapshot lives in [`chat_list`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::groups_v2::Role;
-use presage::libsignal_service::protocol::ServiceId;
+use presage::libsignal_service::prelude::ProfileKey;
+use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::libsignal_service::Profile;
 use presage::store::{ContentExt, ContentsStore, Thread as PresageThread};
 
 pub use crate::core::chat_list;
@@ -171,16 +173,52 @@ pub fn content_has_group_context(content: &Content) -> bool {
     }
 }
 
-/// Resolve a contact's display label from the store: contact name first, then
-/// phone number, or `None` when unknown.
+/// Extract a non-empty display name from a decrypted Signal [`Profile`].
+pub fn profile_display_name(profile: &Profile) -> Option<String> {
+    profile
+        .name
+        .as_ref()
+        .map(|pn| pn.to_string().trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+async fn cached_profile_name<S: ContentsStore>(
+    store: &S,
+    aci: Aci,
+    key: ProfileKey,
+) -> Option<String> {
+    let profile = store.profile(aci.into(), key).await.ok().flatten()?;
+    profile_display_name(&profile)
+}
+
+/// Resolve a contact's display label from the store: saved contact name first,
+/// then cached Signal profile name (for Signal Connections not saved in the
+/// address book), then phone number, or `None` when unknown.
 pub async fn display_name<S: ContentsStore>(store: &S, aci: &str) -> Option<String> {
     let service_id = ServiceId::parse_from_service_id_string(aci)?;
-    let contact = store.contact_by_id(&service_id).await.ok()??;
-    if !contact.name.is_empty() {
-        Some(contact.name)
-    } else {
-        contact.phone_number.map(|p| p.to_string())
+    if let Ok(Some(contact)) = store.contact_by_id(&service_id).await {
+        if !contact.name.is_empty() {
+            return Some(contact.name);
+        }
+        if let Ok(bytes) = <[u8; 32]>::try_from(contact.profile_key.as_slice()) {
+            if let Some(name) =
+                cached_profile_name(store, contact.uuid.into(), ProfileKey::create(bytes)).await
+            {
+                return Some(name);
+            }
+        }
+        if let Some(phone) = contact.phone_number {
+            return Some(phone.to_string());
+        }
     }
+    if let ServiceId::Aci(parsed_aci) = service_id {
+        if let Ok(Some(key)) = store.profile_key(&service_id).await {
+            if let Some(name) = cached_profile_name(store, parsed_aci, key).await {
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 
 /// The locally stored revision for a group, or `0` if not yet cached.
@@ -193,6 +231,68 @@ pub async fn group_revision<S: ContentsStore>(store: &S, key: [u8; 32]) -> u32 {
         .map_or(0, |group| group.revision)
 }
 
+/// Contacts and group members that have a [`ProfileKey`] but no saved contact
+/// name and no cached [`Profile`] yet, so the core can hydrate their Signal
+/// profile names in the background.
+pub async fn uncached_profile_targets<S: ContentsStore>(
+    store: &S,
+    our_aci: &str,
+) -> Vec<(Aci, ProfileKey)> {
+    let mut named_acis: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<Aci> = HashSet::new();
+    let mut targets: Vec<(Aci, ProfileKey)> = Vec::new();
+
+    if let Ok(iter) = store.contacts().await {
+        for contact in iter.flatten() {
+            let parsed_aci: Aci = contact.uuid.into();
+            let aci_str = ServiceId::Aci(parsed_aci).service_id_string();
+            if !contact.name.is_empty() {
+                named_acis.insert(aci_str);
+                continue;
+            }
+            if aci_str == our_aci {
+                continue;
+            }
+            if let Ok(bytes) = <[u8; 32]>::try_from(contact.profile_key.as_slice()) {
+                let key = ProfileKey::create(bytes);
+                if store
+                    .profile(contact.uuid, key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                    && seen.insert(parsed_aci)
+                {
+                    targets.push((parsed_aci, key));
+                }
+            }
+        }
+    }
+
+    if let Ok(iter) = store.groups().await {
+        for (_, group) in iter.flatten() {
+            for member in group.members {
+                let aci_str = ServiceId::Aci(member.aci).service_id_string();
+                if aci_str == our_aci || named_acis.contains(&aci_str) {
+                    continue;
+                }
+                if store
+                    .profile(member.aci.into(), member.profile_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                    && seen.insert(member.aci)
+                {
+                    targets.push((member.aci, member.profile_key));
+                }
+            }
+        }
+    }
+
+    targets
+}
+
 /// Build the UI chat list directly from a [`ContentsStore`]: Note to Self,
 /// synced contacts, and cached groups with resolved [`GroupInfo`] rosters.
 pub async fn chat_list_from_store<S: ContentsStore>(store: &S, our_aci: &str) -> Vec<Chat> {
@@ -203,27 +303,32 @@ pub async fn chat_list_from_store<S: ContentsStore>(store: &S, our_aci: &str) ->
         group: None,
     }];
 
-    // Index contact names once so group member rosters don't re-query SQLite
-    // for every member of every group.
+    // Index real resolved contact names (contact name, cached Signal profile
+    // name, or phone number) — never raw fallback ACIs — so group rosters fall
+    // through cleanly to each member's own profile key or `short_aci`.
     let mut known_names: HashMap<String, String> = HashMap::new();
     if let Ok(iter) = store.contacts().await {
         for contact in iter.flatten() {
-            let aci = ServiceId::Aci(contact.uuid.into()).service_id_string();
-            let title = if !contact.name.is_empty() {
-                contact.name
+            let parsed_aci: Aci = contact.uuid.into();
+            let aci = ServiceId::Aci(parsed_aci).service_id_string();
+            let resolved = if !contact.name.is_empty() {
+                Some(contact.name)
+            } else if let Ok(bytes) = <[u8; 32]>::try_from(contact.profile_key.as_slice()) {
+                cached_profile_name(store, parsed_aci, ProfileKey::create(bytes))
+                    .await
+                    .or_else(|| contact.phone_number.map(|p| p.to_string()))
             } else {
-                contact
-                    .phone_number
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| aci.clone())
+                contact.phone_number.map(|p| p.to_string())
             };
-            known_names.insert(aci.clone(), title.clone());
+            if let Some(name) = &resolved {
+                known_names.insert(aci.clone(), name.clone());
+            }
             if aci == our_aci {
                 continue;
             }
             chats.push(Chat {
-                thread: Thread::Contact(aci),
-                title,
+                thread: Thread::Contact(aci.clone()),
+                title: resolved.unwrap_or_else(|| short_aci(&aci)),
                 is_group: false,
                 group: None,
             });
@@ -232,28 +337,28 @@ pub async fn chat_list_from_store<S: ContentsStore>(store: &S, our_aci: &str) ->
 
     if let Ok(iter) = store.groups().await {
         for (key, group) in iter.flatten() {
-            let mut members: Vec<GroupMember> = group
-                .members
-                .into_iter()
-                .map(|member| {
-                    let aci = ServiceId::Aci(member.aci).service_id_string();
-                    let is_self = aci == our_aci;
-                    let name = if is_self {
-                        "You".to_string()
-                    } else {
-                        known_names
-                            .get(&aci)
-                            .cloned()
-                            .unwrap_or_else(|| short_aci(&aci))
-                    };
-                    GroupMember {
-                        aci,
-                        name,
-                        is_admin: member.role == Role::Administrator,
-                        is_self,
-                    }
-                })
-                .collect();
+            let mut members: Vec<GroupMember> = Vec::with_capacity(group.members.len());
+            for member in group.members {
+                let aci = ServiceId::Aci(member.aci).service_id_string();
+                let is_self = aci == our_aci;
+                let name = if is_self {
+                    "You".to_string()
+                } else if let Some(known) = known_names.get(&aci) {
+                    known.clone()
+                } else if let Some(profile_name) =
+                    cached_profile_name(store, member.aci, member.profile_key).await
+                {
+                    profile_name
+                } else {
+                    short_aci(&aci)
+                };
+                members.push(GroupMember {
+                    aci,
+                    name,
+                    is_admin: member.role == Role::Administrator,
+                    is_self,
+                });
+            }
             members.sort_by(|a, b| {
                 b.is_self
                     .cmp(&a.is_self)

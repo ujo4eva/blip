@@ -5,13 +5,16 @@ mod common;
 use blip_core::model::{GroupInfo, GroupMember, Thread};
 use blip_core::{
     chat_list_from_store, content_has_group_context, display_name, group_revision, short_aci,
+    uncached_profile_targets,
 };
 use presage::libsignal_service::content::{
     Content, ContentBody, DataMessage, GroupContextV2, SyncMessage,
 };
 use presage::libsignal_service::groups_v2::Role;
 use presage::libsignal_service::prelude::{ProfileKey, Uuid};
+use presage::libsignal_service::profile_name::ProfileName;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::libsignal_service::Profile;
 use presage::model::contacts::Contact;
 use presage::model::groups::{Group, Member, PendingMember};
 use presage::store::ContentsStore;
@@ -219,4 +222,106 @@ fn content_has_group_context_detects_direct_and_mirrored_group_messages() {
         }),
     };
     assert!(content_has_group_context(&mirrored_group));
+}
+
+/// Signal Connections (not saved in the phone address book, no phone number)
+/// arrive in `store.contacts()` with `name == ""` and a 32-byte `profile_key`.
+/// Once their profile is cached, both the chat list / group info panel and
+/// `display_name` must show their Signal profile name — and before hydration,
+/// both must use `short_aci` rather than a raw 36-char UUID.
+#[tokio::test]
+async fn signal_connection_resolves_cached_profile_name_or_short_aci() {
+    let mut temp = TempStore::open().await;
+    let store = &mut temp.store;
+
+    let key_bytes = [7u8; 32];
+    let profile_key = ProfileKey::create(key_bytes);
+    let mut conn = contact(PEER_ACI, "");
+    conn.profile_key = key_bytes.to_vec();
+    store.save_contact(&conn).await.expect("save connection");
+
+    let group_key = [88u8; 32];
+    let group = Group {
+        title: "Signal Connections".into(),
+        avatar: String::new(),
+        disappearing_messages_timer: None,
+        access_control: None,
+        revision: 2,
+        members: vec![
+            member(OUR_ACI, Role::Administrator),
+            Member {
+                aci: raw_aci(PEER_ACI),
+                role: Role::Default,
+                profile_key,
+                joined_at_revision: 1,
+                label: None,
+                label_emoji: None,
+            },
+        ],
+        pending_members: Vec::new(),
+        requesting_members: Vec::new(),
+        invite_link_password: Vec::new(),
+        description: None,
+    };
+    store
+        .save_group(group_key, group)
+        .await
+        .expect("save group");
+
+    // Before profile hydration: uncached_profile_targets queues PEER_ACI once,
+    // and both sidebar + group info fall back to short_aci (never full UUID).
+    assert_eq!(
+        uncached_profile_targets(store, OUR_ACI).await,
+        vec![(raw_aci(PEER_ACI), profile_key)]
+    );
+    let before = chat_list_from_store(store, OUR_ACI).await;
+    let before_dm = before
+        .iter()
+        .find(|c| c.thread == Thread::Contact(PEER_ACI.into()))
+        .expect("dm");
+    assert_eq!(before_dm.title, short_aci(PEER_ACI));
+    let before_group = before
+        .iter()
+        .find(|c| c.thread == Thread::Group(group_key))
+        .expect("group");
+    assert_eq!(
+        before_group.group.as_ref().unwrap().members[1].name,
+        short_aci(PEER_ACI)
+    );
+
+    // After profile hydration caches the profile in SQLite:
+    store
+        .save_profile(
+            Uuid::parse_str(PEER_ACI).unwrap(),
+            profile_key,
+            Profile {
+                name: Some(ProfileName {
+                    given_name: "Grace".into(),
+                    family_name: Some("Hopper".into()),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("save profile");
+
+    assert!(uncached_profile_targets(store, OUR_ACI).await.is_empty());
+    assert_eq!(
+        display_name(store, PEER_ACI).await.as_deref(),
+        Some("Grace Hopper")
+    );
+    let after = chat_list_from_store(store, OUR_ACI).await;
+    let after_dm = after
+        .iter()
+        .find(|c| c.thread == Thread::Contact(PEER_ACI.into()))
+        .expect("dm");
+    assert_eq!(after_dm.title, "Grace Hopper");
+    let after_group = after
+        .iter()
+        .find(|c| c.thread == Thread::Group(group_key))
+        .expect("group");
+    assert_eq!(
+        after_group.group.as_ref().unwrap().members[1].name,
+        "Grace Hopper"
+    );
 }

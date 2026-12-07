@@ -27,7 +27,7 @@ pub use reactions::{
 pub use receipts::{receipt_statuses, status_of, StatusUpdate};
 pub use store::{
     chat_list, chat_list_from_store, content_has_group_context, display_name, from_thread,
-    group_revision, last_inbound_message_id, sent_message, short_aci, stored_contents, to_thread,
-    ThreadError,
+    group_revision, last_inbound_message_id, profile_display_name, sent_message, short_aci,
+    stored_contents, to_thread, uncached_profile_targets, ThreadError,
 };
 pub use stream::run_stream_loop;
