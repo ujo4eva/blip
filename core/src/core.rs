@@ -270,6 +270,54 @@ impl Session {
         Ok(timestamp)
     }
 
+    /// Send (or remove, when `emoji` is empty) a reaction to `target_message_id`.
+    ///
+    /// Resolves the target message's author ACI — and, for removals, our
+    /// previously active emoji — from the local store before hitting the
+    /// network.
+    async fn send_reaction(
+        &mut self,
+        thread: &Thread,
+        target_message_id: u64,
+        emoji: &str,
+    ) -> Result<Event, String> {
+        use crate::reactions::{
+            active_reaction_emoji, find_target_author, reaction_message, ReactionError,
+        };
+
+        let store = self.manager.store();
+        let target_author = find_target_author(store, thread, &self.our_aci, target_message_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (wire_emoji, remove) = if emoji.is_empty() {
+            let previous = active_reaction_emoji(store, thread, &self.our_aci, target_message_id)
+                .await
+                .ok_or_else(|| ReactionError::NoActiveReaction.to_string())?;
+            (previous, true)
+        } else {
+            (emoji.to_string(), false)
+        };
+
+        let timestamp = now_millis();
+        let message = reaction_message(
+            target_author,
+            target_message_id,
+            wire_emoji.clone(),
+            remove,
+            timestamp,
+        );
+        self.send_data_message(thread, message, timestamp).await?;
+        Ok(Event::Reaction {
+            thread: thread.clone(),
+            target_message_id,
+            reactor_aci: self.our_aci.clone(),
+            reactor_name: None,
+            emoji: wire_emoji,
+            remove,
+            outgoing: true,
+        })
+    }
+
     /// Send a prepared `DataMessage` to a 1:1 or group thread.
     async fn send_data_message(
         &mut self,
@@ -460,7 +508,21 @@ async fn async_main(
                             }
                         }
                     }
-                    Command::SendReaction { .. } => {} // M5
+                    Command::SendReaction {
+                        thread,
+                        target_message_id,
+                        emoji,
+                    } => match session
+                        .send_reaction(&thread, target_message_id, &emoji)
+                        .await
+                    {
+                        Ok(event) => {
+                            let _ = event_tx.send(event);
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(Event::Error(format!("send reaction: {e}")));
+                        }
+                    },
                     Command::SendAttachment {
                         thread,
                         path,
