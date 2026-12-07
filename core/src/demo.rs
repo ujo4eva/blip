@@ -55,16 +55,19 @@ pub fn sample_chats() -> Vec<Chat> {
             thread: Thread::NoteToSelf,
             title: "Note to Self".into(),
             is_group: false,
+            group: None,
         },
         Chat {
             thread: Thread::Contact("ada-lovelace".into()),
             title: "Ada Lovelace".into(),
             is_group: false,
+            group: None,
         },
         Chat {
             thread: Thread::Group([2u8; 32]),
             title: "Analytical Engine Club".into(),
             is_group: true,
+            group: None,
         },
     ]
 }

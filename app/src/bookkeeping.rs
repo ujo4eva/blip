@@ -8,25 +8,31 @@
 //!   - a message for an unknown thread created a chat with a `contact:…`
 //!     title instead of the sender's name
 
-use blip_core::{Chat, Message, MessageStatus, Thread};
+use blip_core::{Chat, GroupInfo, Message, MessageStatus, Reaction, Thread};
 
 /// One row in the sidebar, plus the messages it holds.
 pub struct ChatEntry {
     pub thread: Thread,
     pub title: String,
     pub is_group: bool,
+    pub group: Option<GroupInfo>,
     pub messages: Vec<Message>,
 }
 
-/// Add a chat if it isn't in the list yet. Never reorders, never duplicates.
+/// Add a chat if it isn't in the list yet, or refresh its title and group
+/// metadata in place without reordering or dropping its messages.
 pub fn upsert_chat(chats: &mut Vec<ChatEntry>, chat: Chat) {
-    if chats.iter().any(|entry| entry.thread == chat.thread) {
+    if let Some(entry) = chats.iter_mut().find(|entry| entry.thread == chat.thread) {
+        entry.title = chat.title;
+        entry.is_group = chat.is_group;
+        entry.group = chat.group;
         return;
     }
     chats.push(ChatEntry {
         thread: chat.thread,
         title: chat.title,
         is_group: chat.is_group,
+        group: chat.group,
         messages: Vec::new(),
     });
 }
@@ -54,6 +60,7 @@ pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) {
                 thread: message.thread.clone(),
                 title,
                 is_group: matches!(message.thread, Thread::Group(_)),
+                group: None,
                 messages: Vec::new(),
             });
             chats.len() - 1
@@ -125,6 +132,37 @@ pub fn set_attachment_path(
     }
 }
 
+/// Apply one reaction add, replacement, or removal to its target message.
+///
+/// Signal allows at most one active reaction per reactor per message, so any
+/// previous reaction from the same `reactor_aci` is replaced (or cleared when
+/// `remove` is true). Unknown threads or message ids are silently ignored —
+/// peers may react to messages sent before blip was linked.
+pub fn apply_reaction(
+    chats: &mut [ChatEntry],
+    thread: &Thread,
+    target_message_id: u64,
+    reaction: Reaction,
+    remove: bool,
+) {
+    let Some(entry) = chats.iter_mut().find(|entry| &entry.thread == thread) else {
+        return;
+    };
+    let Some(message) = entry
+        .messages
+        .iter_mut()
+        .find(|m| m.id == target_message_id)
+    else {
+        return;
+    };
+    message
+        .reactions
+        .retain(|existing| existing.reactor_aci != reaction.reactor_aci);
+    if !remove {
+        message.reactions.push(reaction);
+    }
+}
+
 /// The newest message id in a thread that still needs a read receipt.
 ///
 /// Returns `None` when there is nothing new to acknowledge, so the UI does not
@@ -156,6 +194,7 @@ mod tests {
             is_group: matches!(thread, Thread::Group(_)),
             thread,
             title: title.to_string(),
+            group: None,
         }
     }
 
@@ -197,6 +236,7 @@ mod tests {
             thread: Thread::NoteToSelf,
             title: "Note to Self".into(),
             is_group: false,
+            group: None,
             messages: Vec::new(),
         }];
         let peer = Thread::Contact(ACI.into());
@@ -204,6 +244,7 @@ mod tests {
             thread: peer.clone(),
             title: "Peer".into(),
             is_group: false,
+            group: None,
             messages: Vec::new(),
         });
 
@@ -241,6 +282,7 @@ mod tests {
             thread: Thread::Contact(ACI.into()),
             title: "Peer".into(),
             is_group: false,
+            group: None,
             messages: vec![
                 message(Thread::Contact(ACI.into()), 1, "text", Some(ACI)),
                 {
@@ -342,6 +384,7 @@ mod tests {
             thread: Thread::Contact(ACI.into()),
             title: "Peer".into(),
             is_group: false,
+            group: None,
             messages: Vec::new(),
         }];
         let sent = message(Thread::Contact(ACI.into()), 42, "mine", None);
@@ -375,6 +418,7 @@ mod tests {
             thread: Thread::Contact(ACI.into()),
             title: "Peer".into(),
             is_group: false,
+            group: None,
             messages,
         }]
     }
@@ -452,5 +496,88 @@ mod tests {
             None,
             "an unknown thread has nothing to acknowledge"
         );
+    }
+
+    /// Bug: if a group message arrived before the chat list refresh, the row
+    /// was stuck forever with a `group:[...]` fallback title and no metadata.
+    #[test]
+    fn upsert_chat_updates_title_and_group_info_in_place_preserving_messages() {
+        use blip_core::GroupMember;
+
+        let group_thread = Thread::Group([7u8; 32]);
+        let mut chats = Vec::new();
+        push_message(
+            &mut chats,
+            message(group_thread.clone(), 1, "hello group", Some(ACI)),
+        );
+        assert!(chats[0].title.starts_with("group:"));
+        assert_eq!(chats[0].messages.len(), 1);
+
+        let info = GroupInfo {
+            description: Some("Team chat".into()),
+            members: vec![GroupMember {
+                aci: ACI.into(),
+                name: "Peer".into(),
+                is_admin: true,
+                is_self: false,
+            }],
+            pending_count: 1,
+        };
+        upsert_chat(
+            &mut chats,
+            Chat {
+                thread: group_thread.clone(),
+                title: "Engineering".into(),
+                is_group: true,
+                group: Some(info.clone()),
+            },
+        );
+
+        assert_eq!(chats.len(), 1, "updated in place, never duplicated");
+        assert_eq!(chats[0].title, "Engineering");
+        assert_eq!(chats[0].group, Some(info));
+        assert_eq!(chats[0].messages.len(), 1, "existing messages preserved");
+    }
+
+    #[test]
+    fn apply_reaction_adds_replaces_removes_and_ignores_unknown_targets() {
+        let thread = Thread::Contact(ACI.into());
+        let mut chats = chat_with(vec![message(thread.clone(), 10, "hi", Some(ACI))]);
+
+        let ours = |emoji: &str| Reaction {
+            emoji: emoji.into(),
+            reactor_aci: "self-aci".into(),
+            reactor_name: None,
+            outgoing: true,
+        };
+        let theirs = |emoji: &str| Reaction {
+            emoji: emoji.into(),
+            reactor_aci: ACI.into(),
+            reactor_name: Some("Peer".into()),
+            outgoing: false,
+        };
+
+        // Add our reaction and peer's reaction.
+        apply_reaction(&mut chats, &thread, 10, ours("👍"), false);
+        apply_reaction(&mut chats, &thread, 10, theirs("😂"), false);
+        assert_eq!(chats[0].messages[0].reactions.len(), 2);
+
+        // Changing our reaction replaces only ours (1 per reactor per message).
+        apply_reaction(&mut chats, &thread, 10, ours("❤️"), false);
+        let emojis: Vec<(&str, &str)> = chats[0].messages[0]
+            .reactions
+            .iter()
+            .map(|r| (r.reactor_aci.as_str(), r.emoji.as_str()))
+            .collect();
+        assert_eq!(emojis, vec![(ACI, "😂"), ("self-aci", "❤️")]);
+
+        // Removing clears only ours.
+        apply_reaction(&mut chats, &thread, 10, ours("❤️"), true);
+        assert_eq!(chats[0].messages[0].reactions, vec![theirs("😂")]);
+
+        // Unknown message id or thread is silently ignored (pre-link history).
+        apply_reaction(&mut chats, &thread, 999, ours("🔥"), false);
+        apply_reaction(&mut chats, &Thread::NoteToSelf, 10, ours("🔥"), false);
+        assert_eq!(chats[0].messages[0].reactions, vec![theirs("😂")]);
     }
 }

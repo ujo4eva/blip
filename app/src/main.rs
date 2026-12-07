@@ -18,7 +18,8 @@ use attachment_view::{
 };
 
 use bookkeeping::{
-    push_message, set_attachment_path, set_status, unread_message_id, upsert_chat, ChatEntry,
+    apply_reaction, push_message, set_attachment_path, set_status, unread_message_id, upsert_chat,
+    ChatEntry,
 };
 
 fn main() -> eframe::Result<()> {
@@ -90,6 +91,7 @@ impl BlipApp {
                         thread: chat.thread,
                         title: chat.title,
                         is_group: chat.is_group,
+                        group: chat.group,
                         messages,
                     }
                 })
@@ -196,7 +198,28 @@ impl BlipApp {
             } => {
                 set_status(&mut self.chats, &thread, message_id, status);
             }
-            Event::Reaction { .. } => {}
+            Event::Reaction {
+                thread,
+                target_message_id,
+                reactor_aci,
+                reactor_name,
+                emoji,
+                remove,
+                outgoing,
+            } => {
+                apply_reaction(
+                    &mut self.chats,
+                    &thread,
+                    target_message_id,
+                    blip_core::Reaction {
+                        emoji,
+                        reactor_aci,
+                        reactor_name,
+                        outgoing,
+                    },
+                    remove,
+                );
+            }
             Event::Synced => {
                 self.status = "synced".into();
             }

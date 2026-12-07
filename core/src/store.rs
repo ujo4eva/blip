@@ -5,13 +5,16 @@
 //! real `SqliteStore` without a registered session (see `tests/store_roundtrip.rs`).
 //! The chat-list snapshot lives in [`chat_list`].
 
-use presage::libsignal_service::content::Content;
+use std::collections::HashMap;
+
+use presage::libsignal_service::content::{Content, ContentBody};
+use presage::libsignal_service::groups_v2::Role;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::store::{ContentExt, ContentsStore, Thread as PresageThread};
 
 pub use crate::core::chat_list;
 pub use crate::messages::{content_attachments, content_body};
-use crate::model::{Message, MessageStatus, Thread};
+use crate::model::{Chat, GroupInfo, GroupMember, Message, MessageStatus, Thread};
 
 /// Errors from mapping a [`Thread`] back to presage's representation.
 #[derive(Debug, PartialEq, Eq)]
@@ -147,4 +150,137 @@ pub async fn sent_message<S: ContentsStore>(
         attachments: content_attachments(content),
         reactions: Vec::new(),
     })
+}
+
+/// Short readable label for an ACI when no contact name or phone number is
+/// available (e.g. a group member not in our address book).
+pub fn short_aci(aci: &str) -> String {
+    aci.chars().take(8).collect()
+}
+
+/// Whether `content` carries a Signal GroupV2 context (direct or mirrored).
+pub fn content_has_group_context(content: &Content) -> bool {
+    match &content.body {
+        ContentBody::DataMessage(data) => data.group_v2.is_some(),
+        ContentBody::SynchronizeMessage(sync) => matches!(
+            sync.content.as_ref(),
+            Some(presage::proto::sync_message::Content::Sent(sent))
+                if sent.message.as_ref().is_some_and(|m| m.group_v2.is_some())
+        ),
+        _ => false,
+    }
+}
+
+/// Resolve a contact's display label from the store: contact name first, then
+/// phone number, or `None` when unknown.
+pub async fn display_name<S: ContentsStore>(store: &S, aci: &str) -> Option<String> {
+    let service_id = ServiceId::parse_from_service_id_string(aci)?;
+    let contact = store.contact_by_id(&service_id).await.ok()??;
+    if !contact.name.is_empty() {
+        Some(contact.name)
+    } else {
+        contact.phone_number.map(|p| p.to_string())
+    }
+}
+
+/// The locally stored revision for a group, or `0` if not yet cached.
+pub async fn group_revision<S: ContentsStore>(store: &S, key: [u8; 32]) -> u32 {
+    store
+        .group(key)
+        .await
+        .ok()
+        .flatten()
+        .map_or(0, |group| group.revision)
+}
+
+/// Build the UI chat list directly from a [`ContentsStore`]: Note to Self,
+/// synced contacts, and cached groups with resolved [`GroupInfo`] rosters.
+pub async fn chat_list_from_store<S: ContentsStore>(store: &S, our_aci: &str) -> Vec<Chat> {
+    let mut chats = vec![Chat {
+        thread: Thread::NoteToSelf,
+        title: "Note to Self".into(),
+        is_group: false,
+        group: None,
+    }];
+
+    // Index contact names once so group member rosters don't re-query SQLite
+    // for every member of every group.
+    let mut known_names: HashMap<String, String> = HashMap::new();
+    if let Ok(iter) = store.contacts().await {
+        for contact in iter.flatten() {
+            let aci = ServiceId::Aci(contact.uuid.into()).service_id_string();
+            let title = if !contact.name.is_empty() {
+                contact.name
+            } else {
+                contact
+                    .phone_number
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| aci.clone())
+            };
+            known_names.insert(aci.clone(), title.clone());
+            if aci == our_aci {
+                continue;
+            }
+            chats.push(Chat {
+                thread: Thread::Contact(aci),
+                title,
+                is_group: false,
+                group: None,
+            });
+        }
+    }
+
+    if let Ok(iter) = store.groups().await {
+        for (key, group) in iter.flatten() {
+            let mut members: Vec<GroupMember> = group
+                .members
+                .into_iter()
+                .map(|member| {
+                    let aci = ServiceId::Aci(member.aci).service_id_string();
+                    let is_self = aci == our_aci;
+                    let name = if is_self {
+                        "You".to_string()
+                    } else {
+                        known_names
+                            .get(&aci)
+                            .cloned()
+                            .unwrap_or_else(|| short_aci(&aci))
+                    };
+                    GroupMember {
+                        aci,
+                        name,
+                        is_admin: member.role == Role::Administrator,
+                        is_self,
+                    }
+                })
+                .collect();
+            members.sort_by(|a, b| {
+                b.is_self
+                    .cmp(&a.is_self)
+                    .then_with(|| b.is_admin.cmp(&a.is_admin))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+
+            let description = group
+                .description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty());
+
+            chats.push(Chat {
+                thread: Thread::Group(key),
+                title: if group.title.is_empty() {
+                    "Unnamed group".into()
+                } else {
+                    group.title
+                },
+                is_group: true,
+                group: Some(GroupInfo {
+                    description,
+                    members,
+                    pending_count: group.pending_members.len(),
+                }),
+            });
+        }
+    }
+    chats
 }
