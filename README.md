@@ -4,7 +4,7 @@
 
 An unofficial, native [Signal](https://signal.org) messenger client for Linux, macOS, and Windows — written in Rust with [egui](https://github.com/emilk/egui), linking to your phone as a companion device (the same role Signal Desktop plays). No browser engine.
 
-> **Status:** working end to end on a linked device: linking, live messaging in both directions, history, delivery/read receipts, and attachments (photos and files, 1:1 and groups). Reactions and group management are next; see the roadmap below.
+> **Status:** working end to end on a linked device: linking, live messaging in both directions, history, delivery/read receipts, attachments (photos and files, 1:1 and groups), reactions, and group metadata with Signal profile names. Hardening, notifications, and packaging (M6) are next; see the roadmap below.
 
 **blip is not affiliated with, endorsed by, or connected to Signal Messenger, LLC.** It deliberately uses its own name, logo, and trade dress.
 
@@ -43,7 +43,7 @@ direct pushes are blocked for everyone.
 - [ADR 0001: core owns the protocol, the UI owns pixels](docs/adr/0001-core-app-boundary.md)
 - [ADR 0002: pin the toolchain to an exact patch](docs/adr/0002-pin-the-toolchain.md)
 - [M4 spec: attachments](docs/m4-attachments.md) — completed; records protocol verification and resolved risks
-- [M5 spec: reactions + groups](docs/m5-reactions-groups.md) — proposed; written before implementation, includes open risks
+- [M5 spec: reactions + groups](docs/m5-reactions-groups.md) — completed; records protocol verification and resolved risks
 
 ## Architecture
 
@@ -64,7 +64,7 @@ direct pushes are blocked for everyone.
 - [x] M2 — read path UI (chat list, history, live inbound)
 - [x] M3 — send path + delivery/read receipts
 - [x] M4 — attachments ([spec](docs/m4-attachments.md))
-- [ ] M5 — reactions + groups ([spec](docs/m5-reactions-groups.md))
+- [x] M5 — reactions + groups ([spec](docs/m5-reactions-groups.md))
 - [ ] M6 — hardening, notifications, packaging
 
 Read markers synced *from* the phone are not available: the underlying

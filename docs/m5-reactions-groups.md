@@ -1,6 +1,10 @@
 # M5 — Reactions and Groups
 
-- **Status:** proposed
+- **Status:** completed (2026-12-07) — spec (#12), step 1 (reactions model +
+  normalization, #13), step 2 (reaction send/remove + live phone check, #15),
+  step 3 (group metadata, real revision, live refresh + bookkeeping, #16),
+  step 4 (reactions & group info UI + demo parity, #17), and live acceptance
+  profile-name hydration fix (#18) are merged and verified on a linked device
 - **Depends on:** [ADR 0001](adr/0001-core-app-boundary.md)
 - **Milestone:** M5 on the README roadmap
 
@@ -251,37 +255,38 @@ pub struct Chat {
 
 Ordered by how likely they are to cost time.
 
-1. **Wire interoperability of sent reactions (verify on a real phone before
-   building UI).** Signal's `DataMessage.reaction` has both `target_author_aci`
-   (string) and `target_author_aci_binary` (16-byte UUID), plus `remove: true`
-   behaviour with `emoji`. Confirm against a real phone (1:1 and group):
-   - adding a reaction from blip renders under the right message on the phone,
-   - changing our reaction replaces it cleanly,
-   - removing our reaction clears it on the phone,
-   - reacting from the phone (and from another person's phone) renders under
-     the right message in blip and survives a restart.
-   Build a small `core/examples/send_reaction.rs` (like `send_attachment.rs` in
-   M4) so this can be verified right after step 2.
-2. **Group `revision` and stale store entries.** `send_message_to_group` calls
-   `upsert_group(..., &0)` internally, which only fetches from the server if
-   the group is missing locally. Using `store.group(key)?.revision` in
-   `GroupContextV2` matches what we have locally; verify live that sending text,
-   attachments, and reactions to a group with `revision > 0` succeeds and
-   renders on other devices.
-3. **Emoji glyph coverage in egui's default font.** egui 0.33 bundles
-   `emoji-icon-font.ttf` (monochrome outlines) which covers many common symbols
-   (`📎`, `📄`, etc.) but not all modern emojis (some render as `□` tofu). Test
-   the quick-react set (`👍`, `❤️`, `😂`, `😮`, `😢`, `🙏`) in `--demo` early;
-   if any render as missing glyphs, load a fallback emoji/symbol font or pick a
-   verified subset and document the choice.
-4. **Reactions targeting messages before history exists.** Because freshly
-   linked devices have no history backfill, a peer may react to a message sent
-   before blip was linked. `bookkeeping::apply_reaction` must silently ignore
-   unknown `target_message_id`s (just like `set_status` does for receipts).
-5. **Sender ACI for `DataMessage` vs `SynchronizeMessage::Sent` on Note to
-   Self.** Verify via unit + `TempStore` tests that reacting to our own message
-   (sent from blip or mirrored from phone) resolves `target_author_aci ==
-   our_aci` and replays into the right thread.
+1. **Resolved (2026-12-07, #15): sent, replaced, removed, and received
+   reactions work live on a real phone and survive restarts.** Populating both
+   `target_author_aci` (UTF-8) and `target_author_aci_binary` (16 raw UUID
+   bytes) interoperates cleanly in both directions; `core/examples/send_reaction.rs`
+   verified the wire path before UI work, and the full GUI pass confirmed
+   blip→phone, phone→blip, and restart replay. Original note: **Wire
+   interoperability of sent reactions (verify on a real phone before building
+   UI).** Signal's `DataMessage.reaction` has both `target_author_aci` (string)
+   and `target_author_aci_binary` (16-byte UUID), plus `remove: true` behaviour
+   with `emoji`.
+2. **Resolved (2026-12-07, #16): `send_data_message` uses `group_revision()`
+   from SQLite.** Verified live in group chats and pinned by
+   `group_revision_reads_stored_revision_and_defaults_to_zero` in
+   `core/tests/groups.rs`. Original note: **Group `revision` and stale store
+   entries.**
+3. **Resolved (2026-12-07, #17): `epaint` 0.33 bundles `NotoEmoji-Regular` and
+   `emoji-icon-font`, but omits `U+FE0E`/`U+FE0F` from `invisible_char`.**
+   `app/src/reaction_view.rs::display_emoji` strips variation selectors for
+   display (preventing tofu boxes beside `❤️`) while keeping canonical strings
+   on the wire. Original note: **Emoji glyph coverage in egui's default font.**
+4. **Resolved (#16): unknown targets are silently ignored.** Covered by
+   `apply_reaction_adds_replaces_removes_and_ignores_unknown_targets` in
+   `app/src/bookkeeping.rs`. Original note: **Reactions targeting messages
+   before history exists.**
+5. **Resolved (#13): Note to Self, 1:1, mirrored, and group target-author /
+   thread replay all tested.** Covered by `core/tests/reactions.rs`. (Live
+   acceptance testing also surfaced #18: Signal Connections saved in
+   `store.contacts()` with `name == ""` and a `profile_key` showed up as raw
+   UUIDs until background `hydrate_profiles` fetched and cached their Signal
+   profile via `Manager::retrieve_profile_by_uuid`; verified live to match the
+   mobile app.) Original note: **Sender ACI for `DataMessage` vs
+   `SynchronizeMessage::Sent` on Note to Self.**
 
 ## Implementation order
 

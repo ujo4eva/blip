@@ -72,13 +72,13 @@ in the PR instead of faking it.
 
 ## Where things stand
 
-- Roadmap: the checklist in `README.md`. M0–M4 done.
-- Next: **M5 — reactions + groups**, spec at `docs/m5-reactions-groups.md`.
-  Follow its implementation order; note the open risks (especially risk #1,
-  live phone verification of sent/removed reactions, and the upstream `presage`
-  constraint that group mutations have no public API).
-- Known protocol limitations (no history backfill, receipts 1:1 only) are in
-  the README; do not plan around fixing them here — they are upstream.
+- Roadmap: the checklist in `README.md`. M0–M5 done.
+- Next: **M6 — hardening, notifications, packaging** (spec not yet written;
+  follow the spec-first pattern in `docs/m4-attachments.md` and
+  `docs/m5-reactions-groups.md` before coding).
+- Known protocol limitations (no history backfill, receipts 1:1 only, no public
+  `presage` group-mutation API) are in the README and M5 spec; do not plan
+  around fixing them here — they are upstream.
 
 ## Things that bite
 
@@ -92,5 +92,15 @@ in the PR instead of faking it.
   use `image` + `ColorImage::from_bytes` (see the M4 spec, decision 7).
 - `presage::store::Thread::try_from(&Content)` falls through to
   `metadata.sender` for outgoing 1:1 `DataMessage`s (it only knows the
-  recipient via `override_thread` on save). `message_from_content` resolves
-  them from `metadata.destination`; tested in `tests/store_roundtrip.rs`.
+  recipient via `override_thread` on save). `content_thread` resolves them from
+  `metadata.destination` for both messages and reactions; tested in
+  `tests/store_roundtrip.rs` and `tests/reactions.rs`.
+- `epaint` 0.33 omits Unicode variation selectors (`U+FE0E`/`U+FE0F`) from
+  `invisible_char`, so emojis like `❤️` draw a tofu box unless stripped for
+  display (`app/src/reaction_view.rs::display_emoji`); keep canonical strings
+  on the wire.
+- Signal Connections (not in phone address book) land in `store.contacts()`
+  with `name == ""` and a 32-byte `profile_key`; `presage` does not fetch their
+  Signal profile automatically. `core`'s `hydrate_profiles` fetches and caches
+  them via `Manager::retrieve_profile_by_uuid` and `store.profile` resolves
+  them (tested in `tests/groups.rs`).
