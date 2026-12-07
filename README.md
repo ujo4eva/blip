@@ -43,6 +43,7 @@ direct pushes are blocked for everyone.
 - [ADR 0001: core owns the protocol, the UI owns pixels](docs/adr/0001-core-app-boundary.md)
 - [ADR 0002: pin the toolchain to an exact patch](docs/adr/0002-pin-the-toolchain.md)
 - [M4 spec: attachments](docs/m4-attachments.md) — completed; records protocol verification and resolved risks
+- [M5 spec: reactions + groups](docs/m5-reactions-groups.md) — proposed; written before implementation, includes open risks
 
 ## Architecture
 
@@ -63,7 +64,7 @@ direct pushes are blocked for everyone.
 - [x] M2 — read path UI (chat list, history, live inbound)
 - [x] M3 — send path + delivery/read receipts
 - [x] M4 — attachments ([spec](docs/m4-attachments.md))
-- [ ] M5 — reactions + groups
+- [ ] M5 — reactions + groups ([spec](docs/m5-reactions-groups.md))
 - [ ] M6 — hardening, notifications, packaging
 
 Read markers synced *from* the phone are not available: the underlying
