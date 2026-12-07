@@ -23,7 +23,7 @@ up front.
 | Milestone | Spec | Status |
 | --- | --- | --- |
 | M4 — attachments | [m4-attachments.md](m4-attachments.md) | completed |
-| M5 — reactions + groups | [m5-reactions-groups.md](m5-reactions-groups.md) | proposed |
+| M5 — reactions + groups | [m5-reactions-groups.md](m5-reactions-groups.md) | completed |
 
 ## Conventions
 
