@@ -15,6 +15,7 @@ use crate::commands::Command;
 use crate::events::Event;
 use crate::messages::message_from_content;
 use crate::model::{Chat, Message, Thread};
+use crate::reactions::reaction_from_content;
 use crate::receipts::receipt_statuses;
 use crate::store::{from_thread, last_inbound_message_id, sent_message, stored_contents};
 use crate::stream::run_stream_loop;
@@ -549,10 +550,21 @@ async fn normalize<S: ContentsStore>(
     } else {
         contact_name(&sender_aci, store).await
     };
-    if let Some(mut message) = message_from_content(content, our_aci, sender_name) {
+    if let Some(mut message) = message_from_content(content, our_aci, sender_name.clone()) {
         let dir = crate::attachments::attachments_dir(&data_dir());
         crate::attachments::fill_cached_paths(&mut message, &dir);
         events.push(Event::Message(message));
+    }
+    if let Some(update) = reaction_from_content(content, our_aci) {
+        events.push(Event::Reaction {
+            thread: update.thread,
+            target_message_id: update.target_message_id,
+            reactor_aci: update.reactor_aci,
+            reactor_name: sender_name,
+            emoji: update.emoji,
+            remove: update.remove,
+            outgoing: update.outgoing,
+        });
     }
     events
 }

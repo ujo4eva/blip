@@ -82,6 +82,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: true,
                 sent_at: 1_000,
                 attachments: Vec::new(),
+                reactions: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -93,6 +94,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: true,
                 sent_at: 1_060,
                 attachments: Vec::new(),
+                reactions: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -104,6 +106,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: true,
                 sent_at: 1_120,
                 attachments: vec![sample_photo()],
+                reactions: Vec::new(),
             },
         ],
         Thread::Contact(_) => vec![
@@ -117,6 +120,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: false,
                 sent_at: 1_000,
                 attachments: Vec::new(),
+                reactions: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -128,6 +132,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: true,
                 sent_at: 1_060,
                 attachments: Vec::new(),
+                reactions: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -139,6 +144,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: false,
                 sent_at: 1_120,
                 attachments: vec![sample_photo()],
+                reactions: Vec::new(),
             },
         ],
         Thread::Group(_) => vec![
@@ -152,6 +158,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: false,
                 sent_at: 2_000,
                 attachments: Vec::new(),
+                reactions: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -163,6 +170,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: false,
                 sent_at: 2_030,
                 attachments: vec![sample_document()],
+                reactions: Vec::new(),
             },
             Message {
                 thread: thread.clone(),
@@ -174,6 +182,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: true,
                 sent_at: 2_060,
                 attachments: Vec::new(),
+                reactions: Vec::new(),
             },
         ],
     }

@@ -46,6 +46,20 @@ pub struct Message {
     /// Attachments on this message, in protocol order. An attachment-only
     /// message has an empty `body` but is not empty.
     pub attachments: Vec<Attachment>,
+    /// Active emoji reactions on this message, at most one per reactor.
+    pub reactions: Vec<Reaction>,
+}
+
+/// One emoji reaction placed on a message by a single participant.
+///
+/// Signal allows at most one active reaction per reactor per message:
+/// reacting with a new emoji replaces the previous one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: String,
+    pub reactor_aci: String,
+    pub reactor_name: Option<String>,
+    pub outgoing: bool,
 }
 
 /// One attachment on a message, as described by the protocol pointer.

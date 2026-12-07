@@ -7,7 +7,7 @@
 use presage::libsignal_service::content::{AttachmentPointer, Content, ContentBody};
 use presage::store::{ContentExt, Thread as PresageThread};
 
-use crate::model::{Attachment, Message};
+use crate::model::{Attachment, Message, Thread};
 use crate::store::to_thread;
 
 /// The text body of a `Content`, if it carries a message at all.
@@ -83,6 +83,27 @@ fn attachment_from_pointer(pointer: &AttachmentPointer) -> Attachment {
     }
 }
 
+/// Resolve the UI thread for a presage `Content`.
+///
+/// `presage::Manager::send_message` saves our outgoing 1:1 `DataMessage`s under
+/// `Thread::Contact(recipient)` via `override_thread`, while
+/// `PresageThread::try_from` falls through to `metadata.sender` (our ACI).
+/// Without resolving outgoing 1:1 `DataMessage`s from `metadata.destination`,
+/// every 1:1 message or reaction sent from blip replays into Note to Self
+/// after a restart.
+pub fn content_thread(content: &Content, our_aci: &str) -> Option<Thread> {
+    let outgoing = content.metadata.sender.service_id_string() == our_aci;
+    let presage_thread = match PresageThread::try_from(content).ok()? {
+        PresageThread::Contact(_)
+            if outgoing && matches!(content.body, ContentBody::DataMessage(_)) =>
+        {
+            PresageThread::Contact(content.metadata.destination)
+        }
+        other => other,
+    };
+    Some(to_thread(&presage_thread, our_aci))
+}
+
 /// Convert one presage `Content` into a blip `Message`, if it carries a
 /// message we render. Pure: store lookups are the caller's job.
 pub fn message_from_content(
@@ -92,20 +113,7 @@ pub fn message_from_content(
 ) -> Option<Message> {
     let sender_aci = content.metadata.sender.service_id_string();
     let outgoing = sender_aci == our_aci;
-    let presage_thread = match PresageThread::try_from(content).ok()? {
-        // presage::Manager::send_message saves our outgoing 1:1 DataMessage
-        // under Thread::Contact(recipient) via override_thread, while
-        // PresageThread::try_from falls through to metadata.sender (our ACI).
-        // Without this, every 1:1 message sent from blip replays into Note
-        // to Self after a restart.
-        PresageThread::Contact(_)
-            if outgoing && matches!(content.body, ContentBody::DataMessage(_)) =>
-        {
-            PresageThread::Contact(content.metadata.destination)
-        }
-        other => other,
-    };
-    let thread = to_thread(&presage_thread, our_aci);
+    let thread = content_thread(content, our_aci)?;
 
     let body = content_body(content).unwrap_or_default();
     let attachment_list = content_attachments(content);
@@ -127,5 +135,6 @@ pub fn message_from_content(
         status: None,
         sent_at,
         attachments: attachment_list,
+        reactions: Vec::new(),
     })
 }

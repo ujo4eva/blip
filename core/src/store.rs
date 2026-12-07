@@ -145,5 +145,6 @@ pub async fn sent_message<S: ContentsStore>(
         status: Some(MessageStatus::Sent),
         sent_at,
         attachments: content_attachments(content),
+        reactions: Vec::new(),
     })
 }
