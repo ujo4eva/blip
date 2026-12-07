@@ -21,11 +21,16 @@ pub struct ChatEntry {
 
 /// Add a chat if it isn't in the list yet, or refresh its title and group
 /// metadata in place without reordering or dropping its messages.
+///
+/// When refreshed group members or contact titles resolve a participant's
+/// name (e.g. after background Signal profile hydration), existing inbound
+/// messages and reaction tooltips in that thread are updated in place too.
 pub fn upsert_chat(chats: &mut Vec<ChatEntry>, chat: Chat) {
     if let Some(entry) = chats.iter_mut().find(|entry| entry.thread == chat.thread) {
         entry.title = chat.title;
         entry.is_group = chat.is_group;
         entry.group = chat.group;
+        refresh_participant_names(entry);
         return;
     }
     chats.push(ChatEntry {
@@ -35,6 +40,43 @@ pub fn upsert_chat(chats: &mut Vec<ChatEntry>, chat: Chat) {
         group: chat.group,
         messages: Vec::new(),
     });
+}
+
+/// Backfill `sender_name` and `reactor_name` on already-loaded messages once
+/// `Event::Chats` resolves human names for participants.
+fn refresh_participant_names(entry: &mut ChatEntry) {
+    if let Some(group) = &entry.group {
+        for message in &mut entry.messages {
+            if !message.outgoing {
+                if let Some(aci) = message.sender_aci.as_deref() {
+                    if let Some(member) = group.members.iter().find(|m| m.aci == aci) {
+                        message.sender_name = Some(member.name.clone());
+                    }
+                }
+            }
+            for reaction in &mut message.reactions {
+                if !reaction.outgoing {
+                    if let Some(member) =
+                        group.members.iter().find(|m| m.aci == reaction.reactor_aci)
+                    {
+                        reaction.reactor_name = Some(member.name.clone());
+                    }
+                }
+            }
+        }
+    } else if let Thread::Contact(contact_aci) = &entry.thread {
+        let title = entry.title.clone();
+        for message in &mut entry.messages {
+            if !message.outgoing && message.sender_aci.as_deref() == Some(contact_aci.as_str()) {
+                message.sender_name = Some(title.clone());
+            }
+            for reaction in &mut message.reactions {
+                if !reaction.outgoing && reaction.reactor_aci == *contact_aci {
+                    reaction.reactor_name = Some(title.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Add a message to its thread, creating the thread if it is new.
@@ -537,6 +579,11 @@ mod tests {
         assert_eq!(chats[0].title, "Engineering");
         assert_eq!(chats[0].group, Some(info));
         assert_eq!(chats[0].messages.len(), 1, "existing messages preserved");
+        assert_eq!(
+            chats[0].messages[0].sender_name.as_deref(),
+            Some("Peer"),
+            "existing inbound message sender name refreshed from resolved member roster"
+        );
     }
 
     #[test]
