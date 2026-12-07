@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use crate::model::{Attachment, Chat, Message, MessageStatus, Thread};
+use crate::model::{
+    Attachment, Chat, GroupInfo, GroupMember, Message, MessageStatus, Reaction, Thread,
+};
 
 /// A small PNG for demo attachments (a flat sunset, 1.4 KB). Embedded so
 /// `--demo` renders an inline image with no linked account and no network.
@@ -67,7 +69,30 @@ pub fn sample_chats() -> Vec<Chat> {
             thread: Thread::Group([2u8; 32]),
             title: "Analytical Engine Club".into(),
             is_group: true,
-            group: None,
+            group: Some(GroupInfo {
+                description: Some("Notes, punch cards, and scheduling for Engine #2.".into()),
+                members: vec![
+                    GroupMember {
+                        aci: "demo-self".into(),
+                        name: "You".into(),
+                        is_admin: true,
+                        is_self: true,
+                    },
+                    GroupMember {
+                        aci: "ada-lovelace".into(),
+                        name: "Ada Lovelace".into(),
+                        is_admin: true,
+                        is_self: false,
+                    },
+                    GroupMember {
+                        aci: "charles-babbage".into(),
+                        name: "Charles Babbage".into(),
+                        is_admin: false,
+                        is_self: false,
+                    },
+                ],
+                pending_count: 1,
+            }),
         },
     ]
 }
@@ -147,7 +172,12 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: false,
                 sent_at: 1_120,
                 attachments: vec![sample_photo()],
-                reactions: Vec::new(),
+                reactions: vec![Reaction {
+                    emoji: "❤️".into(),
+                    reactor_aci: "demo-self".into(),
+                    reactor_name: None,
+                    outgoing: true,
+                }],
             },
         ],
         Thread::Group(_) => vec![
@@ -161,7 +191,37 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 outgoing: false,
                 sent_at: 2_000,
                 attachments: Vec::new(),
-                reactions: Vec::new(),
+                reactions: vec![
+                    Reaction {
+                        emoji: "👍".into(),
+                        reactor_aci: "ada-lovelace".into(),
+                        reactor_name: Some("Ada Lovelace".into()),
+                        outgoing: false,
+                    },
+                    Reaction {
+                        emoji: "👍".into(),
+                        reactor_aci: "demo-self".into(),
+                        reactor_name: None,
+                        outgoing: true,
+                    },
+                ],
+            },
+            Message {
+                thread: thread.clone(),
+                id: 23,
+                status: None,
+                sender_aci: Some("ada-lovelace".into()),
+                sender_name: Some("Ada Lovelace".into()),
+                body: "Count me in — bringing the Bernoulli tables.".into(),
+                outgoing: false,
+                sent_at: 2_015,
+                attachments: Vec::new(),
+                reactions: vec![Reaction {
+                    emoji: "😂".into(),
+                    reactor_aci: "charles-babbage".into(),
+                    reactor_name: Some("Charles Babbage".into()),
+                    outgoing: false,
+                }],
             },
             Message {
                 thread: thread.clone(),

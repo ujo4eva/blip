@@ -5,22 +5,23 @@ use std::{
 };
 
 use blip_core::attachments::{content_type_for, MAX_ATTACHMENT_BYTES};
-use blip_core::model::Attachment;
-use blip_core::{demo, Command, Event, Message, MessageStatus, Thread};
+use blip_core::model::{Attachment, GroupInfo};
+use blip_core::{demo, Command, Event, Message, MessageStatus, Reaction, Thread};
 use eframe::egui;
 
 mod attachment_view;
 mod bookkeeping;
 mod link_screen;
+mod reaction_view;
 
 use attachment_view::{
     fit_within, is_image, tile_icon, tile_label, ThumbnailState, Thumbnails, BUBBLE_IMAGE_EDGE,
 };
-
 use bookkeeping::{
     apply_reaction, push_message, set_attachment_path, set_status, unread_message_id, upsert_chat,
     ChatEntry,
 };
+use reaction_view::{display_emoji, group_reactions, pill_label, QUICK_REACTIONS};
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
@@ -68,6 +69,10 @@ struct BlipApp {
     downloading: HashSet<(Thread, u64, String)>,
     /// Decoded images, keyed by file path.
     thumbnails: Thumbnails,
+    /// Message whose compact quick-react bar is currently open.
+    reacting_to: Option<(Thread, u64)>,
+    /// Whether the collapsible group info panel is open for the selected group.
+    show_group_info: bool,
 }
 
 /// Something a click inside the transcript asked for, applied after drawing
@@ -78,6 +83,14 @@ enum TranscriptAction {
         message_id: u64,
         digest: String,
     },
+    /// Send a reaction (`emoji` empty = remove our current reaction).
+    React {
+        thread: Thread,
+        target_message_id: u64,
+        emoji: String,
+    },
+    /// Open or close the quick-react picker for one message.
+    ToggleQuickReact { thread: Thread, message_id: u64 },
 }
 
 impl BlipApp {
@@ -109,6 +122,8 @@ impl BlipApp {
                 picker: None,
                 downloading: HashSet::new(),
                 thumbnails: Thumbnails::default(),
+                reacting_to: None,
+                show_group_info: false,
             };
         }
 
@@ -126,6 +141,8 @@ impl BlipApp {
             picker: None,
             downloading: HashSet::new(),
             thumbnails: Thumbnails::default(),
+            reacting_to: None,
+            show_group_info: false,
         };
         app.connect(cc.egui_ctx.clone(), tx);
         app
@@ -391,6 +408,46 @@ impl BlipApp {
                     });
                 }
             }
+            TranscriptAction::React {
+                thread,
+                target_message_id,
+                emoji,
+            } => {
+                self.reacting_to = None;
+                match &self.backend {
+                    Backend::Live { commands } => {
+                        let _ = commands.send(Command::SendReaction {
+                            thread,
+                            target_message_id,
+                            emoji,
+                        });
+                    }
+                    Backend::Demo => {
+                        let remove = emoji.is_empty();
+                        apply_reaction(
+                            &mut self.chats,
+                            &thread,
+                            target_message_id,
+                            Reaction {
+                                emoji,
+                                reactor_aci: "demo-self".into(),
+                                reactor_name: None,
+                                outgoing: true,
+                            },
+                            remove,
+                        );
+                    }
+                    Backend::Unlinked => {}
+                }
+            }
+            TranscriptAction::ToggleQuickReact { thread, message_id } => {
+                let key = (thread, message_id);
+                if self.reacting_to.as_ref() == Some(&key) {
+                    self.reacting_to = None;
+                } else {
+                    self.reacting_to = Some(key);
+                }
+            }
         }
     }
 
@@ -478,6 +535,10 @@ impl BlipApp {
             );
         });
         if let Some(idx) = clicked {
+            if self.selected != Some(idx) {
+                self.reacting_to = None;
+                self.show_group_info = false;
+            }
             self.selected = Some(idx);
             let thread = self.chats[idx].thread.clone();
             self.mark_read(&thread);
@@ -492,7 +553,28 @@ impl BlipApp {
         let mut actions = Vec::new();
         ui.vertical(|ui| {
             if let Some(chat) = self.chats.get(idx) {
-                ui.heading(&chat.title);
+                ui.horizontal(|ui| {
+                    ui.heading(&chat.title);
+                    if let Some(group) = &chat.group {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let arrow = if self.show_group_info { "▴" } else { "▾" };
+                            let count = group.members.len();
+                            let noun = if count == 1 { "member" } else { "members" };
+                            if ui
+                                .small_button(format!("{count} {noun} {arrow}"))
+                                .on_hover_text("Toggle group info")
+                                .clicked()
+                            {
+                                self.show_group_info = !self.show_group_info;
+                            }
+                        });
+                    }
+                });
+                if self.show_group_info {
+                    if let Some(group) = &chat.group {
+                        show_group_info_panel(ui, group);
+                    }
+                }
             }
             ui.separator();
             // Disjoint borrows: the transcript reads `chats` while the
@@ -502,6 +584,7 @@ impl BlipApp {
                 thumbnails,
                 downloading,
                 backend,
+                reacting_to,
                 ..
             } = self;
             let can_download = matches!(backend, Backend::Live { .. });
@@ -523,6 +606,9 @@ impl BlipApp {
                             } else {
                                 egui::Align::Min
                             });
+                            let picker_open = reacting_to
+                                .as_ref()
+                                .is_some_and(|(t, id)| t == &message.thread && *id == message.id);
                             ui.with_layout(layout, |ui| {
                                 show_bubble(
                                     ui,
@@ -530,6 +616,7 @@ impl BlipApp {
                                     thumbnails,
                                     downloading,
                                     can_download,
+                                    picker_open,
                                     &mut actions,
                                 );
                             });
@@ -587,13 +674,56 @@ impl BlipApp {
     }
 }
 
-/// One message: sender, attachments, body, and the receipt glyph.
+/// Collapsible group details: description, resolved member roster, and
+/// pending invite count.
+fn show_group_info_panel(ui: &mut egui::Ui, group: &GroupInfo) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .corner_radius(4.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(desc) = &group.description {
+                ui.label(egui::RichText::new(desc).italics());
+                ui.add_space(4.0);
+            }
+            ui.label(egui::RichText::new(format!("Members ({})", group.members.len())).strong());
+            egui::ScrollArea::vertical()
+                .id_salt("group_members_scroll")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for member in &group.members {
+                        ui.horizontal(|ui| {
+                            ui.label(&member.name);
+                            if member.is_admin {
+                                ui.label(egui::RichText::new("admin").small().weak());
+                            }
+                        });
+                    }
+                });
+            if group.pending_count > 0 {
+                let noun = if group.pending_count == 1 {
+                    "pending invite"
+                } else {
+                    "pending invites"
+                };
+                ui.label(
+                    egui::RichText::new(format!("{} {noun}", group.pending_count))
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+}
+
+/// One message: sender, attachments, body, receipt glyph, and reactions.
 fn show_bubble(
     ui: &mut egui::Ui,
     message: &Message,
     thumbnails: &mut Thumbnails,
     downloading: &HashSet<(Thread, u64, String)>,
     can_download: bool,
+    picker_open: bool,
     actions: &mut Vec<TranscriptAction>,
 ) {
     // Receipts only apply to our own sends.
@@ -638,6 +768,93 @@ fn show_bubble(
                 ui.label(label);
             }
         });
+
+    show_reactions(ui, message, picker_open, actions);
+}
+
+/// Grouped reaction pills and the compact quick-react trigger below a bubble.
+fn show_reactions(
+    ui: &mut egui::Ui,
+    message: &Message,
+    picker_open: bool,
+    actions: &mut Vec<TranscriptAction>,
+) {
+    let pills = group_reactions(&message.reactions);
+    let row_layout = if message.outgoing {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    let our_emoji = message
+        .reactions
+        .iter()
+        .find(|r| r.outgoing)
+        .map(|r| display_emoji(&r.emoji));
+
+    ui.with_layout(row_layout, |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let trigger = ui
+            .small_button(if picker_open { "×" } else { "+" })
+            .on_hover_text("React");
+        if trigger.clicked() {
+            actions.push(TranscriptAction::ToggleQuickReact {
+                thread: message.thread.clone(),
+                message_id: message.id,
+            });
+        }
+        for pill in &pills {
+            let mut button = egui::Button::new(pill_label(pill)).small();
+            if pill.reacted_by_us {
+                button = button
+                    .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.35))
+                    .stroke(ui.visuals().selection.stroke);
+            }
+            if ui.add(button).on_hover_text(&pill.tooltip).clicked() {
+                let emoji = if pill.reacted_by_us {
+                    String::new()
+                } else {
+                    pill.emoji.clone()
+                };
+                actions.push(TranscriptAction::React {
+                    thread: message.thread.clone(),
+                    target_message_id: message.id,
+                    emoji,
+                });
+            }
+        }
+    });
+
+    if picker_open {
+        egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .inner_margin(egui::Margin::symmetric(4, 2))
+            .corner_radius(4.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for &emoji in QUICK_REACTIONS {
+                        let normalized = display_emoji(emoji);
+                        let is_ours = our_emoji.as_deref() == Some(normalized.as_str());
+                        let mut button = egui::Button::new(&normalized).small();
+                        if is_ours {
+                            button = button.stroke(ui.visuals().selection.stroke);
+                        }
+                        if ui.add(button).clicked() {
+                            actions.push(TranscriptAction::React {
+                                thread: message.thread.clone(),
+                                target_message_id: message.id,
+                                emoji: if is_ours {
+                                    String::new()
+                                } else {
+                                    emoji.to_string()
+                                },
+                            });
+                        }
+                    }
+                });
+            });
+    }
 }
 
 /// An image inline once its bytes are local and decodable; otherwise a file
