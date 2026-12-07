@@ -73,8 +73,10 @@ in the PR instead of faking it.
 ## Where things stand
 
 - Roadmap: the checklist in `README.md`. M0–M4 done.
-- Next: **M5 — reactions + groups** (spec not yet written; follow the spec-first
-  pattern in `docs/m4-attachments.md` before coding).
+- Next: **M5 — reactions + groups**, spec at `docs/m5-reactions-groups.md`.
+  Follow its implementation order; note the open risks (especially risk #1,
+  live phone verification of sent/removed reactions, and the upstream `presage`
+  constraint that group mutations have no public API).
 - Known protocol limitations (no history backfill, receipts 1:1 only) are in
   the README; do not plan around fixing them here — they are upstream.
 
