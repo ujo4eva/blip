@@ -2,7 +2,6 @@ use std::{env, fmt, fs, path::PathBuf, sync::mpsc, time::Duration};
 
 use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{ContentBody, GroupContextV2, ReceiptMessage};
-use presage::libsignal_service::protocol::ServiceId;
 use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
@@ -17,53 +16,15 @@ use crate::messages::message_from_content;
 use crate::model::{Chat, Message, Thread};
 use crate::reactions::reaction_from_content;
 use crate::receipts::receipt_statuses;
-use crate::store::{from_thread, last_inbound_message_id, sent_message, stored_contents};
+use crate::store::{
+    chat_list_from_store, content_has_group_context, display_name, from_thread, group_revision,
+    last_inbound_message_id, sent_message, short_aci, stored_contents,
+};
 use crate::stream::run_stream_loop;
 
 /// Snapshot of all known chats: Note to Self, synced contacts, cached groups.
 pub async fn chat_list(manager: &Manager<SqliteStore, Registered>, our_aci: &str) -> Vec<Chat> {
-    let mut chats = vec![Chat {
-        thread: Thread::NoteToSelf,
-        title: "Note to Self".into(),
-        is_group: false,
-    }];
-
-    let store = manager.store();
-    if let Ok(iter) = store.contacts().await {
-        for contact in iter.flatten() {
-            let aci = ServiceId::Aci(contact.uuid.into()).service_id_string();
-            if aci == our_aci {
-                continue;
-            }
-            let title = if contact.name.is_empty() {
-                contact
-                    .phone_number
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| aci.clone())
-            } else {
-                contact.name
-            };
-            chats.push(Chat {
-                thread: Thread::Contact(aci),
-                title,
-                is_group: false,
-            });
-        }
-    }
-    if let Ok(iter) = store.groups().await {
-        for (key, group) in iter.flatten() {
-            chats.push(Chat {
-                thread: Thread::Group(key),
-                title: if group.title.is_empty() {
-                    "Unnamed group".into()
-                } else {
-                    group.title
-                },
-                is_group: true,
-            });
-        }
-    }
-    chats
+    chat_list_from_store(manager.store(), our_aci).await
 }
 
 /// The presage protocol futures are very large: the default 2 MB spawned
@@ -332,9 +293,10 @@ impl Session {
                 .await
                 .map_err(|e| format!("{e:?}")),
             Ok(PresageThread::Group(key)) => {
+                let revision = group_revision(self.manager.store(), key).await;
                 message.group_v2 = Some(GroupContextV2 {
                     master_key: Some(key.to_vec()),
-                    revision: Some(0),
+                    revision: Some(revision),
                     ..Default::default()
                 });
                 self.manager
@@ -454,8 +416,18 @@ async fn async_main(
                         Received::QueueEmpty => {
                             let _ = event_tx.send(Event::Synced);
                         }
-                        Received::Contacts => {}
+                        Received::Contacts => {
+                            let chats = chat_list_from_store(&store, &our_aci).await;
+                            let _ = event_tx.send(Event::Chats(chats));
+                        }
                         Received::Content(ref content) => {
+                            // presage upserts groups before yielding content, so
+                            // refreshing chats here surfaces new/renamed groups
+                            // and membership updates before the message lands.
+                            if content_has_group_context(content) {
+                                let chats = chat_list_from_store(&store, &our_aci).await;
+                                let _ = event_tx.send(Event::Chats(chats));
+                            }
                             for event in normalize(content, &our_aci, &store).await {
                                 let _ = event_tx.send(event);
                             }
@@ -610,7 +582,13 @@ async fn normalize<S: ContentsStore>(
     let sender_name = if outgoing {
         None
     } else {
-        contact_name(&sender_aci, store).await
+        match display_name(store, &sender_aci).await {
+            Some(name) => Some(name),
+            // In a group, every inbound bubble/reaction needs a readable label
+            // even when the member is not in our address book.
+            None if content_has_group_context(content) => Some(short_aci(&sender_aci)),
+            None => None,
+        }
     };
     if let Some(mut message) = message_from_content(content, our_aci, sender_name.clone()) {
         let dir = crate::attachments::attachments_dir(&data_dir());
@@ -629,14 +607,6 @@ async fn normalize<S: ContentsStore>(
         });
     }
     events
-}
-
-async fn contact_name<S: ContentsStore>(aci: &str, store: &S) -> Option<String> {
-    let service_id = ServiceId::parse_from_service_id_string(aci)?;
-    let contact: Option<presage::model::contacts::Contact> =
-        store.contact_by_id(&service_id).await.ok()?;
-    let contact = contact?;
-    (!contact.name.is_empty()).then_some(contact.name)
 }
 
 #[allow(dead_code)]

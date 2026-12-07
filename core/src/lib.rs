@@ -19,14 +19,15 @@ pub use events::Event;
 pub use messages::{
     content_attachments, content_body, content_pointers, content_thread, message_from_content,
 };
-pub use model::{Chat, Message, MessageStatus, Reaction, Thread};
+pub use model::{Chat, GroupInfo, GroupMember, Message, MessageStatus, Reaction, Thread};
 pub use reactions::{
     active_reaction_emoji, content_reaction, find_target_author, reaction_from_content,
     reaction_message, ReactionError, ReactionUpdate,
 };
 pub use receipts::{receipt_statuses, status_of, StatusUpdate};
 pub use store::{
-    chat_list, from_thread, last_inbound_message_id, sent_message, stored_contents, to_thread,
+    chat_list, chat_list_from_store, content_has_group_context, display_name, from_thread,
+    group_revision, last_inbound_message_id, sent_message, short_aci, stored_contents, to_thread,
     ThreadError,
 };
 pub use stream::run_stream_loop;

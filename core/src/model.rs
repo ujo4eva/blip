@@ -22,12 +22,30 @@ impl fmt::Display for Thread {
     }
 }
 
+/// One participant in a Signal group, with display name resolved in `core`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMember {
+    pub aci: String,
+    pub name: String,
+    pub is_admin: bool,
+    pub is_self: bool,
+}
+
+/// Group metadata surfaced to the UI for group threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInfo {
+    pub description: Option<String>,
+    pub members: Vec<GroupMember>,
+    pub pending_count: usize,
+}
+
 /// A chat as shown in the UI list, with display metadata resolved.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chat {
     pub thread: Thread,
     pub title: String,
     pub is_group: bool,
+    pub group: Option<GroupInfo>,
 }
 
 /// A message, normalized across inbound / outbound / sync paths.
