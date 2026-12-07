@@ -20,6 +20,16 @@ pub enum Event {
         message_id: u64,
         status: MessageStatus,
     },
+    /// A reaction was added, replaced, or removed on a message.
+    Reaction {
+        thread: Thread,
+        target_message_id: u64,
+        reactor_aci: String,
+        reactor_name: Option<String>,
+        emoji: String,
+        remove: bool,
+        outgoing: bool,
+    },
     /// Initial sync of the queue drained; safe to send now.
     Synced,
     /// The bytes of a requested attachment are on disk.

@@ -196,6 +196,7 @@ impl BlipApp {
             } => {
                 set_status(&mut self.chats, &thread, message_id, status);
             }
+            Event::Reaction { .. } => {}
             Event::Synced => {
                 self.status = "synced".into();
             }
@@ -271,6 +272,7 @@ impl BlipApp {
                     status: Some(MessageStatus::Sent),
                     sent_at: 0,
                     attachments,
+                    reactions: Vec::new(),
                 };
                 if let Some(entry) = self.chats.get_mut(idx) {
                     entry.messages.push(message);

@@ -170,6 +170,7 @@ mod tests {
             status: None,
             sent_at: id,
             attachments: Vec::new(),
+            reactions: Vec::new(),
         }
     }
 
@@ -365,6 +366,7 @@ mod tests {
             status,
             sent_at: id,
             attachments: Vec::new(),
+            reactions: Vec::new(),
         }
     }
 
