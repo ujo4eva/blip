@@ -47,6 +47,54 @@ pub fn format_chat_timestamp(sent_at: u64, now: DateTime<Local>) -> String {
     }
 }
 
+/// Compact time-of-day string for a single message bubble (`7:16 PM`).
+pub fn format_message_time(sent_at: u64, now: DateTime<Local>) -> String {
+    let Some(ts) = resolve_local_time(sent_at, now) else {
+        return String::new();
+    };
+    ts.format("%-I:%M %p").to_string()
+}
+
+/// Label for a centered transcript date divider (`Today`, `Yesterday`,
+/// `Wednesday`, `Dec 7`, or `Dec 7, 2025`).
+pub fn date_divider_label(sent_at: u64, now: DateTime<Local>) -> Option<String> {
+    let ts = resolve_local_time(sent_at, now)?;
+    let today = now.date_naive();
+    let date = ts.date_naive();
+    let days_ago = today.signed_duration_since(date).num_days();
+
+    let label = if days_ago == 0 {
+        "Today".to_string()
+    } else if days_ago == 1 {
+        "Yesterday".to_string()
+    } else if (2..7).contains(&days_ago) {
+        ts.format("%A").to_string()
+    } else if date.year() == today.year() {
+        ts.format("%b %-d").to_string()
+    } else {
+        ts.format("%b %-d, %Y").to_string()
+    };
+    Some(label)
+}
+
+/// Whether two timestamps fall on the same local calendar day.
+pub fn same_calendar_day(a: u64, b: u64, now: DateTime<Local>) -> bool {
+    match (resolve_local_time(a, now), resolve_local_time(b, now)) {
+        (Some(ta), Some(tb)) => ta.date_naive() == tb.date_naive(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether two timestamps are close enough to visually group consecutive
+/// messages from the same sender (within 5 minutes).
+pub fn within_grouping_window(prev: u64, curr: u64, now: DateTime<Local>) -> bool {
+    match (resolve_local_time(prev, now), resolve_local_time(curr, now)) {
+        (Some(a), Some(b)) => (b - a).num_seconds().abs() <= 5 * 60,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +143,24 @@ mod tests {
             demo_ts.ends_with("AM") || demo_ts.ends_with("PM"),
             "expected recent time of day, got {demo_ts:?}"
         );
+    }
+
+    #[test]
+    fn date_dividers_and_calendar_day_checks_work() {
+        let now = fixed_now();
+        let today_a = (now - Duration::minutes(20)).timestamp_millis() as u64;
+        let today_b = (now - Duration::minutes(17)).timestamp_millis() as u64;
+        let yesterday = (now - Duration::days(1)).timestamp_millis() as u64;
+
+        assert_eq!(date_divider_label(today_a, now).as_deref(), Some("Today"));
+        assert_eq!(
+            date_divider_label(yesterday, now).as_deref(),
+            Some("Yesterday")
+        );
+        assert!(same_calendar_day(today_a, today_b, now));
+        assert!(!same_calendar_day(today_a, yesterday, now));
+        assert!(within_grouping_window(today_a, today_b, now));
+        assert!(!within_grouping_window(yesterday, today_a, now));
+        assert_eq!(format_message_time(today_a, now), "7:10 PM");
     }
 }

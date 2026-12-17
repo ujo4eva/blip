@@ -5,12 +5,14 @@ use std::{
 };
 
 use blip_core::attachments::{content_type_for, MAX_ATTACHMENT_BYTES};
-use blip_core::model::{Attachment, GroupInfo};
+use blip_core::model::Attachment;
 use blip_core::{demo, Command, Event, Message, MessageStatus, Reaction, Thread};
 use eframe::egui;
 
 mod attachment_view;
 mod bookkeeping;
+mod conversation;
+mod group_info;
 mod icons;
 mod link_screen;
 mod reaction_view;
@@ -19,17 +21,14 @@ mod theme;
 mod time_fmt;
 mod widgets;
 
-use attachment_view::{
-    fit_within, is_image, tile_label, ThumbnailState, Thumbnails, BUBBLE_IMAGE_EDGE,
-};
+use attachment_view::Thumbnails;
 use bookkeeping::{
     apply_reaction, push_message, set_attachment_path, set_status, unread_message_id, upsert_chat,
     ChatEntry, ChatFilter,
 };
-use icons::{icon_button, mime_icon, paint_icon, Icon};
-use reaction_view::{display_emoji, group_reactions, pill_label, QUICK_REACTIONS};
+use conversation::{ConversationAction, LightboxImage};
 use sidebar::SidebarAction;
-use theme::{bold_text, Palette, ThemeState};
+use theme::ThemeState;
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
@@ -69,7 +68,7 @@ struct BlipApp {
     /// Newest inbound message per thread we have already acknowledged, so we
     /// send one read receipt per new message and not one per frame.
     last_read: HashMap<Thread, u64>,
-    /// A file picked with 📎, waiting for Send. The draft becomes its caption.
+    /// A file picked with `+`, waiting for Send. The draft becomes its caption.
     staged: Option<PathBuf>,
     /// The open file dialog's answer, if one is open (it runs off-thread).
     picker: Option<mpsc::Receiver<Option<PathBuf>>>,
@@ -80,7 +79,7 @@ struct BlipApp {
     thumbnails: Thumbnails,
     /// Message whose compact quick-react bar is currently open.
     reacting_to: Option<(Thread, u64)>,
-    /// Whether the collapsible group info panel is open for the selected group.
+    /// Whether the right-side group info drawer is open for the selected group.
     show_group_info: bool,
     /// Active color palette, user theme mode, and live Omarchy watcher.
     theme: ThemeState,
@@ -91,24 +90,8 @@ struct BlipApp {
     /// True after initial bootstrap sync finishes; only messages arriving
     /// afterwards bump unread badges.
     synced: bool,
-}
-
-/// Something a click inside the transcript asked for, applied after drawing
-/// (the transcript is drawn while `self.chats` is borrowed).
-enum TranscriptAction {
-    Download {
-        thread: Thread,
-        message_id: u64,
-        digest: String,
-    },
-    /// Send a reaction (`emoji` empty = remove our current reaction).
-    React {
-        thread: Thread,
-        target_message_id: u64,
-        emoji: String,
-    },
-    /// Open or close the quick-react picker for one message.
-    ToggleQuickReact { thread: Thread, message_id: u64 },
+    /// Full-size image currently shown in the lightbox overlay.
+    lightbox: Option<LightboxImage>,
 }
 
 impl BlipApp {
@@ -157,6 +140,7 @@ impl BlipApp {
                 search: String::new(),
                 filter: ChatFilter::All,
                 synced: true,
+                lightbox: None,
             };
         }
 
@@ -180,6 +164,7 @@ impl BlipApp {
             search: String::new(),
             filter: ChatFilter::All,
             synced: false,
+            lightbox: None,
         };
         app.connect(cc.egui_ctx.clone(), tx);
         app
@@ -213,7 +198,6 @@ impl BlipApp {
 
     /// Drain all pending core events into local state.
     fn pump_events(&mut self) {
-        // std::sync::Mutex lock scope; take everything out at once.
         let events: Vec<Event> = {
             let rx = self.inbox.lock().expect("inbox poisoned");
             rx.try_iter().collect()
@@ -269,7 +253,7 @@ impl BlipApp {
                     &mut self.chats,
                     &thread,
                     target_message_id,
-                    blip_core::Reaction {
+                    Reaction {
                         emoji,
                         reactor_aci,
                         reactor_name,
@@ -297,8 +281,6 @@ impl BlipApp {
                 digest,
                 error,
             } => {
-                // Only the button that was clicked is re-enabled; other
-                // in-flight downloads keep their spinner.
                 self.downloading.remove(&(thread, message_id, digest));
                 self.status = format!("error: {error}");
             }
@@ -325,9 +307,6 @@ impl BlipApp {
 
         match &self.backend {
             Backend::Demo => {
-                // Demo mode has no network: the picked file is "sent" by
-                // pointing the bubble straight at it, which exercises the
-                // whole rendering path offline.
                 let attachments = staged
                     .iter()
                     .map(|path| Attachment {
@@ -344,15 +323,16 @@ impl BlipApp {
                         flags: 0,
                     })
                     .collect();
+                let now = blip_core::now_millis();
                 let message = Message {
                     thread: thread.clone(),
-                    id: blip_core::now_millis(),
+                    id: now,
                     sender_aci: None,
                     sender_name: None,
                     body,
                     outgoing: true,
                     status: Some(MessageStatus::Sent),
-                    sent_at: 0,
+                    sent_at: now,
                     attachments,
                     reactions: Vec::new(),
                 };
@@ -366,7 +346,6 @@ impl BlipApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    // Uploads take a while; the echo replaces this status.
                     self.status = format!("sending {name}…");
                     let caption = (!body.is_empty()).then_some(body);
                     let _ = commands.send(Command::SendAttachment {
@@ -417,8 +396,6 @@ impl BlipApp {
         };
         self.picker = None;
         let Some(path) = picked else { return };
-        // The core enforces the cap too; checking here says so at once
-        // instead of after a send attempt.
         match std::fs::metadata(&path) {
             Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
                 self.status = format!(
@@ -431,9 +408,15 @@ impl BlipApp {
         }
     }
 
-    fn apply(&mut self, action: TranscriptAction) {
+    fn apply_conversation_action(&mut self, ctx: &egui::Context, action: ConversationAction) {
         match action {
-            TranscriptAction::Download {
+            ConversationAction::ToggleGroupInfo => {
+                self.show_group_info = !self.show_group_info;
+            }
+            ConversationAction::OpenPicker => self.open_picker(ctx),
+            ConversationAction::UnstageAttachment => self.staged = None,
+            ConversationAction::SendDraft => self.send_draft(),
+            ConversationAction::Download {
                 thread,
                 message_id,
                 digest,
@@ -450,7 +433,7 @@ impl BlipApp {
                     });
                 }
             }
-            TranscriptAction::React {
+            ConversationAction::React {
                 thread,
                 target_message_id,
                 emoji,
@@ -482,7 +465,7 @@ impl BlipApp {
                     Backend::Unlinked => {}
                 }
             }
-            TranscriptAction::ToggleQuickReact { thread, message_id } => {
+            ConversationAction::ToggleQuickReact { thread, message_id } => {
                 let key = (thread, message_id);
                 if self.reacting_to.as_ref() == Some(&key) {
                     self.reacting_to = None;
@@ -490,23 +473,18 @@ impl BlipApp {
                     self.reacting_to = Some(key);
                 }
             }
+            ConversationAction::OpenLightbox(item) => {
+                self.lightbox = Some(item);
+            }
         }
     }
 
-    /// The thread currently on screen, if any.
     fn selected_thread(&self) -> Option<&Thread> {
         let idx = self.selected?;
         self.chats.get(idx).map(|entry| &entry.thread)
     }
 
-    /// Acknowledge everything new in a thread, once.
-    ///
-    /// The core decides which message the receipt refers to (the newest one
-    /// they sent us); we only track what has already been acknowledged so we
-    /// do not re-send a receipt on every frame.
     fn mark_read(&mut self, thread: &Thread) {
-        // Signal has no read receipts for groups; asking anyway would surface
-        // an error every time a group message arrives.
         if matches!(thread, Thread::Group(_)) {
             return;
         }
@@ -521,6 +499,7 @@ impl BlipApp {
             });
         }
     }
+
     fn select_chat(&mut self, idx: usize) {
         if idx >= self.chats.len() {
             return;
@@ -546,6 +525,7 @@ impl eframe::App for BlipApp {
         let palette = self.theme.palette;
         match self.backend {
             Backend::Demo | Backend::Live { .. } => {
+                // Left sidebar.
                 let sidebar_action = sidebar::show(
                     ctx,
                     &self.chats,
@@ -563,467 +543,82 @@ impl eframe::App for BlipApp {
                         SidebarAction::CycleTheme => self.theme.cycle(ctx),
                     }
                 }
+
                 let palette = self.theme.palette;
+
+                // Optional right-side Group Info inspector drawer.
+                if self.show_group_info {
+                    let close_drawer = self
+                        .selected
+                        .and_then(|idx| self.chats.get(idx))
+                        .is_none_or(|chat| match &chat.group {
+                            Some(group) => group_info::show(
+                                ctx,
+                                &chat.thread.to_string(),
+                                &chat.title,
+                                group,
+                                &palette,
+                            ),
+                            None => true,
+                        });
+                    if close_drawer {
+                        self.show_group_info = false;
+                    }
+                }
+
+                // Central conversation pane.
+                let mut conv_actions = Vec::new();
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(palette.chat)
-                            .inner_margin(egui::Margin::symmetric(12, 8)),
-                    )
-                    .show(ctx, |ui| self.show_thread(ui));
+                    .frame(egui::Frame::new().fill(palette.chat))
+                    .show(ctx, |ui| {
+                        let Self {
+                            chats,
+                            selected,
+                            draft,
+                            staged,
+                            picker,
+                            thumbnails,
+                            downloading,
+                            backend,
+                            reacting_to,
+                            show_group_info,
+                            ..
+                        } = self;
+                        let can_download = matches!(backend, Backend::Live { .. });
+                        if let Some(chat) = selected.and_then(|idx| chats.get(idx)) {
+                            conv_actions = conversation::show(
+                                ui,
+                                chat,
+                                draft,
+                                staged.as_deref(),
+                                picker.is_some(),
+                                thumbnails,
+                                downloading,
+                                can_download,
+                                reacting_to.as_ref(),
+                                *show_group_info,
+                                &palette,
+                            );
+                        } else {
+                            conversation::show_empty_state(ui, &palette);
+                        }
+                    });
+                for action in conv_actions {
+                    self.apply_conversation_action(ctx, action);
+                }
+
+                // Full-window image lightbox overlay.
+                if let Some(item) = self.lightbox.clone() {
+                    if conversation::show_lightbox(ctx, &item, &mut self.thumbnails, &palette) {
+                        self.lightbox = None;
+                    }
+                }
             }
             Backend::Unlinked => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(palette.window))
-                    .show(ctx, |ui| link_screen::show(ui, &self.status));
+                    .show(ctx, |ui| link_screen::show(ui, &self.status, &palette));
             }
         }
     }
-}
-
-impl BlipApp {
-    fn show_thread(&mut self, ui: &mut egui::Ui) {
-        let Some(idx) = self.selected else {
-            ui.label("Select a chat");
-            return;
-        };
-        let palette = self.theme.palette;
-        let mut actions = Vec::new();
-        ui.vertical(|ui| {
-            if let Some(chat) = self.chats.get(idx) {
-                ui.horizontal(|ui| {
-                    let key = chat.thread.to_string();
-                    widgets::avatar(
-                        ui,
-                        &key,
-                        &chat.title,
-                        chat.is_group,
-                        matches!(chat.thread, Thread::NoteToSelf),
-                        32.0,
-                        &palette,
-                    );
-                    ui.add_space(4.0);
-                    ui.label(bold_text(&chat.title, 16.0, palette.text));
-                    if let Some(group) = &chat.group {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let count = group.members.len();
-                            let noun = if count == 1 { "member" } else { "members" };
-                            let tip = format!("Group info ({count} {noun})");
-                            if icon_button(
-                                ui,
-                                Icon::Info,
-                                28.0,
-                                &palette,
-                                self.show_group_info,
-                                true,
-                                &tip,
-                            )
-                            .clicked()
-                            {
-                                self.show_group_info = !self.show_group_info;
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("{count} {noun}"))
-                                    .size(12.0)
-                                    .color(palette.secondary),
-                            );
-                        });
-                    }
-                });
-                if self.show_group_info {
-                    if let Some(group) = &chat.group {
-                        show_group_info_panel(ui, group);
-                    }
-                }
-            }
-            ui.separator();
-            // Disjoint borrows: the transcript reads `chats` while the
-            // thumbnail cache fills in.
-            let Self {
-                chats,
-                thumbnails,
-                downloading,
-                backend,
-                reacting_to,
-                ..
-            } = self;
-            let can_download = matches!(backend, Backend::Live { .. });
-            // Leave room for the composer (one row, two with a staged file).
-            let composer = if self.staged.is_some() { 64.0 } else { 36.0 };
-            let transcript_height = (ui.available_height() - composer).max(80.0);
-            if let Some(chat) = chats.get(idx) {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .max_height(transcript_height)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        for message in &chat.messages {
-                            // Top-down, aligned to our side: a right-to-left
-                            // row would stretch the bubble across the width.
-                            let layout = egui::Layout::top_down(if message.outgoing {
-                                egui::Align::Max
-                            } else {
-                                egui::Align::Min
-                            });
-                            let picker_open = reacting_to
-                                .as_ref()
-                                .is_some_and(|(t, id)| t == &message.thread && *id == message.id);
-                            ui.with_layout(layout, |ui| {
-                                show_bubble(
-                                    ui,
-                                    message,
-                                    thumbnails,
-                                    downloading,
-                                    can_download,
-                                    picker_open,
-                                    &palette,
-                                    &mut actions,
-                                );
-                            });
-                        }
-                    });
-            }
-            ui.separator();
-            self.show_composer(ui);
-        });
-        for action in actions {
-            self.apply(action);
-        }
-    }
-
-    fn show_composer(&mut self, ui: &mut egui::Ui) {
-        let palette = self.theme.palette;
-        if let Some(path) = &self.staged {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            let mut unstage = false;
-            ui.horizontal(|ui| {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-                paint_icon(
-                    ui.painter(),
-                    icon_rect,
-                    mime_icon(content_type_for(path)),
-                    palette.accent,
-                );
-                ui.label(bold_text(&name, 13.0, palette.text));
-                ui.label(
-                    egui::RichText::new("the message becomes its caption")
-                        .size(12.0)
-                        .color(palette.secondary),
-                );
-                unstage =
-                    icon_button(ui, Icon::Close, 22.0, &palette, false, true, "Remove").clicked();
-            });
-            if unstage {
-                self.staged = None;
-            }
-        }
-        ui.horizontal(|ui| {
-            let attach = icon_button(
-                ui,
-                Icon::Paperclip,
-                30.0,
-                &palette,
-                false,
-                self.picker.is_none(),
-                "Attach a file",
-            );
-            if attach.clicked() {
-                self.open_picker(ui.ctx());
-            }
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.draft)
-                    .hint_text(if self.staged.is_some() {
-                        "Add a caption"
-                    } else {
-                        "Type a message"
-                    })
-                    .desired_width((ui.available_width() - 42.0).max(80.0)),
-            );
-            let ready = !self.draft.trim().is_empty() || self.staged.is_some();
-            let send = icon_button(ui, Icon::Send, 30.0, &palette, ready, ready, "Send");
-            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if send.clicked() || (enter && ready) {
-                self.send_draft();
-                response.request_focus();
-            }
-        });
-    }
-}
-
-/// Collapsible group details: description, resolved member roster, and
-/// pending invite count.
-fn show_group_info_panel(ui: &mut egui::Ui, group: &GroupInfo) {
-    egui::Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .corner_radius(4.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(desc) = &group.description {
-                ui.label(egui::RichText::new(desc).italics());
-                ui.add_space(4.0);
-            }
-            ui.label(egui::RichText::new(format!("Members ({})", group.members.len())).strong());
-            egui::ScrollArea::vertical()
-                .id_salt("group_members_scroll")
-                .max_height(120.0)
-                .show(ui, |ui| {
-                    for member in &group.members {
-                        ui.horizontal(|ui| {
-                            ui.label(&member.name);
-                            if member.is_admin {
-                                ui.label(egui::RichText::new("admin").small().weak());
-                            }
-                        });
-                    }
-                });
-            if group.pending_count > 0 {
-                let noun = if group.pending_count == 1 {
-                    "pending invite"
-                } else {
-                    "pending invites"
-                };
-                ui.label(
-                    egui::RichText::new(format!("{} {noun}", group.pending_count))
-                        .small()
-                        .weak(),
-                );
-            }
-        });
-}
-
-/// One message: sender, attachments, body, receipt glyph, and reactions.
-#[allow(clippy::too_many_arguments)]
-fn show_bubble(
-    ui: &mut egui::Ui,
-    message: &Message,
-    thumbnails: &mut Thumbnails,
-    downloading: &HashSet<(Thread, u64, String)>,
-    can_download: bool,
-    picker_open: bool,
-    palette: &Palette,
-    actions: &mut Vec<TranscriptAction>,
-) {
-    // Receipts only apply to our own sends.
-    let status = message.status.filter(|_| message.outgoing);
-    let fill = if message.outgoing {
-        palette.bubble_out
-    } else {
-        palette.bubble_in
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, palette.outline))
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .corner_radius(10.0)
-        // The frame inherits the side-aligned layout, so it hugs its content.
-        .show(ui, |ui| {
-            if let Some(name) = &message.sender_name {
-                let key = message.sender_aci.as_deref().unwrap_or(name);
-                ui.label(bold_text(name, 12.5, widgets::color_for_key(key, palette)));
-            }
-            for attachment in &message.attachments {
-                show_attachment(
-                    ui,
-                    message,
-                    attachment,
-                    thumbnails,
-                    downloading,
-                    can_download,
-                    palette,
-                    actions,
-                );
-            }
-            let mut text = message.body.clone();
-            if let Some(status) = status {
-                if !text.is_empty() {
-                    text.push(' ');
-                }
-                text.push_str(status.glyph());
-            }
-            if !text.is_empty() {
-                let color = if status == Some(MessageStatus::Read) {
-                    palette.read
-                } else if message.outgoing {
-                    palette.bubble_out_text
-                } else {
-                    palette.text
-                };
-                ui.label(egui::RichText::new(text).color(color));
-            }
-        });
-
-    show_reactions(ui, message, picker_open, palette, actions);
-}
-
-/// Grouped reaction pills and the compact quick-react trigger below a bubble.
-fn show_reactions(
-    ui: &mut egui::Ui,
-    message: &Message,
-    picker_open: bool,
-    palette: &Palette,
-    actions: &mut Vec<TranscriptAction>,
-) {
-    let pills = group_reactions(&message.reactions);
-    let row_layout = if message.outgoing {
-        egui::Layout::right_to_left(egui::Align::Center)
-    } else {
-        egui::Layout::left_to_right(egui::Align::Center)
-    };
-    let our_emoji = message
-        .reactions
-        .iter()
-        .find(|r| r.outgoing)
-        .map(|r| display_emoji(&r.emoji));
-
-    ui.with_layout(row_layout, |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let trigger = icon_button(
-            ui,
-            if picker_open {
-                Icon::Close
-            } else {
-                Icon::SmilePlus
-            },
-            22.0,
-            palette,
-            picker_open,
-            true,
-            "React",
-        );
-        if trigger.clicked() {
-            actions.push(TranscriptAction::ToggleQuickReact {
-                thread: message.thread.clone(),
-                message_id: message.id,
-            });
-        }
-        for pill in &pills {
-            let mut button = egui::Button::new(pill_label(pill)).small();
-            if pill.reacted_by_us {
-                button = button
-                    .fill(ui.visuals().selection.bg_fill)
-                    .stroke(ui.visuals().selection.stroke);
-            }
-            if ui.add(button).on_hover_text(&pill.tooltip).clicked() {
-                let emoji = if pill.reacted_by_us {
-                    String::new()
-                } else {
-                    pill.emoji.clone()
-                };
-                actions.push(TranscriptAction::React {
-                    thread: message.thread.clone(),
-                    target_message_id: message.id,
-                    emoji,
-                });
-            }
-        }
-    });
-
-    if picker_open {
-        egui::Frame::new()
-            .fill(palette.overlay)
-            .stroke(egui::Stroke::new(1.0_f32, palette.outline))
-            .inner_margin(egui::Margin::symmetric(4, 2))
-            .corner_radius(8.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for &emoji in QUICK_REACTIONS {
-                        let normalized = display_emoji(emoji);
-                        let is_ours = our_emoji.as_deref() == Some(normalized.as_str());
-                        let mut button = egui::Button::new(&normalized).small();
-                        if is_ours {
-                            button = button.stroke(ui.visuals().selection.stroke);
-                        }
-                        if ui.add(button).clicked() {
-                            actions.push(TranscriptAction::React {
-                                thread: message.thread.clone(),
-                                target_message_id: message.id,
-                                emoji: if is_ours {
-                                    String::new()
-                                } else {
-                                    emoji.to_string()
-                                },
-                            });
-                        }
-                    }
-                });
-            });
-    }
-}
-
-/// An image inline once its bytes are local and decodable; otherwise a file
-/// tile with a download button while there is something to download.
-#[allow(clippy::too_many_arguments)]
-fn show_attachment(
-    ui: &mut egui::Ui,
-    message: &Message,
-    attachment: &Attachment,
-    thumbnails: &mut Thumbnails,
-    downloading: &HashSet<(Thread, u64, String)>,
-    can_download: bool,
-    palette: &Palette,
-    actions: &mut Vec<TranscriptAction>,
-) {
-    if let Some(path) = &attachment.local_path {
-        if is_image(&attachment.content_type) {
-            match thumbnails.get(ui.ctx(), path) {
-                ThumbnailState::Ready(texture) => {
-                    let size = fit_within(texture.size_vec2(), BUBBLE_IMAGE_EDGE);
-                    ui.add(egui::Image::new((texture.id(), size)))
-                        .on_hover_text(tile_label(attachment));
-                    return;
-                }
-                ThumbnailState::Decoding => {
-                    ui.spinner();
-                    return;
-                }
-                // Not decodable after all: fall through to a tile.
-                ThumbnailState::Failed => {}
-            }
-        }
-    }
-
-    ui.horizontal(|ui| {
-        let (icon_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-        paint_icon(
-            ui.painter(),
-            icon_rect,
-            mime_icon(&attachment.content_type),
-            palette.accent,
-        );
-        ui.label(tile_label(attachment));
-        if attachment.local_path.is_some() {
-            ui.label(egui::RichText::new("saved").color(palette.secondary))
-                .on_hover_text(
-                    attachment
-                        .local_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
-                );
-            return;
-        }
-        let Some(digest) = attachment.digest.clone() else {
-            return;
-        };
-        let key = (message.thread.clone(), message.id, digest);
-        if downloading.contains(&key) {
-            ui.spinner();
-        } else if can_download
-            && icon_button(ui, Icon::Download, 24.0, palette, false, true, "Download").clicked()
-        {
-            let (thread, message_id, digest) = key;
-            actions.push(TranscriptAction::Download {
-                thread,
-                message_id,
-                digest,
-            });
-        }
-    });
 }

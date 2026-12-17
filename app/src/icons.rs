@@ -10,7 +10,7 @@ use crate::theme::Palette;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Search,
-    Paperclip,
+    Plus,
     Send,
     Download,
     Check,
@@ -27,6 +27,7 @@ pub enum Icon {
     Moon,
     Palette,
     Bookmark,
+    Lock,
 }
 
 /// Paint `icon` centered inside `rect` with clean rounded stroke caps.
@@ -43,27 +44,9 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.circle_stroke(p(-0.08, -0.08), s * 0.28, stroke);
             painter.line_segment([p(0.13, 0.13), p(0.36, 0.36)], stroke);
         }
-        Icon::Paperclip => {
-            let pts = [
-                p(0.24, -0.14),
-                p(-0.10, 0.20),
-                p(-0.24, 0.20),
-                p(-0.30, 0.12),
-                p(-0.24, 0.02),
-                p(0.12, -0.34),
-                p(0.28, -0.34),
-                p(0.34, -0.22),
-                p(0.28, -0.08),
-                p(-0.12, 0.32),
-                p(-0.30, 0.32),
-            ];
-            painter.line_segment([pts[0], pts[1]], stroke);
-            painter.line_segment([pts[1], pts[4]], stroke);
-            painter.line_segment([pts[4], pts[5]], stroke);
-            painter.line_segment([pts[5], pts[7]], stroke);
-            painter.line_segment([pts[7], pts[8]], stroke);
-            painter.line_segment([pts[8], pts[9]], stroke);
-            painter.line_segment([pts[9], pts[10]], stroke);
+        Icon::Plus => {
+            painter.line_segment([p(0.0, -0.32), p(0.0, 0.32)], stroke);
+            painter.line_segment([p(-0.32, 0.0), p(0.32, 0.0)], stroke);
         }
         Icon::Send => {
             // Crisp paper plane pointing right-up.
@@ -210,6 +193,15 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 p(-0.22, 0.34),
             ];
             painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        Icon::Lock => {
+            let body = Rect::from_min_max(p(-0.28, -0.04), p(0.28, 0.36));
+            painter.rect_stroke(body, 3.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment([p(-0.16, -0.04), p(-0.16, -0.20)], stroke);
+            painter.line_segment([p(-0.16, -0.20), p(-0.08, -0.32)], stroke);
+            painter.line_segment([p(-0.08, -0.32), p(0.08, -0.32)], stroke);
+            painter.line_segment([p(0.08, -0.32), p(0.16, -0.20)], stroke);
+            painter.line_segment([p(0.16, -0.20), p(0.16, -0.04)], stroke);
         }
     }
 }

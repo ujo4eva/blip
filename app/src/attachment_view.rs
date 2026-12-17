@@ -19,7 +19,7 @@ use eframe::egui;
 pub const THUMBNAIL_EDGE: u32 = 512;
 
 /// Longest edge, in points, of an image drawn in a bubble.
-pub const BUBBLE_IMAGE_EDGE: f32 = 240.0;
+pub const BUBBLE_IMAGE_EDGE: f32 = 300.0;
 
 /// Human-readable size, in the binary units file managers use.
 pub fn format_size(bytes: u64) -> String {
@@ -49,18 +49,45 @@ pub fn is_image(content_type: &str) -> bool {
     )
 }
 
-/// The one-line description on a file tile: name, then size when known.
-/// A pointer without a file name falls back to its MIME type, so a tile is
-/// never blank.
-pub fn tile_label(attachment: &Attachment) -> String {
-    let name = attachment
+/// Primary display name for an attachment (file name, MIME type, or fallback).
+pub fn attachment_name(attachment: &Attachment) -> &str {
+    attachment
         .file_name
         .as_deref()
         .filter(|name| !name.is_empty())
         .unwrap_or(match attachment.content_type.as_str() {
             "" => "attachment",
             other => other,
+        })
+}
+
+/// Short human-readable type + size subtitle for a file card (e.g. `PDF · 2.3 MB`).
+pub fn attachment_subtitle(attachment: &Attachment) -> String {
+    let kind = attachment
+        .file_name
+        .as_deref()
+        .and_then(|n| n.rsplit_once('.').map(|(_, ext)| ext.to_ascii_uppercase()))
+        .filter(|ext| !ext.is_empty() && ext.len() <= 6)
+        .unwrap_or_else(|| {
+            attachment
+                .content_type
+                .split('/')
+                .nth(1)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "FILE".to_string())
         });
+    match attachment.size {
+        Some(size) => format!("{kind} · {}", format_size(size.into())),
+        None => kind,
+    }
+}
+
+/// The one-line description on a file tile: name, then size when known.
+/// A pointer without a file name falls back to its MIME type, so a tile is
+/// never blank.
+pub fn tile_label(attachment: &Attachment) -> String {
+    let name = attachment_name(attachment);
     match attachment.size {
         Some(size) => format!("{name} · {}", format_size(size.into())),
         None => name.to_string(),
