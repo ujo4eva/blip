@@ -67,16 +67,6 @@ pub fn tile_label(attachment: &Attachment) -> String {
     }
 }
 
-/// The icon for a file tile, by broad MIME category.
-pub fn tile_icon(content_type: &str) -> &'static str {
-    match content_type.split('/').next().unwrap_or_default() {
-        "image" => "🖼",
-        "video" => "🎞",
-        "audio" => "🎵",
-        _ => "📄",
-    }
-}
-
 /// Fit `size` inside a square of `edge`, keeping the aspect ratio and never
 /// scaling up.
 pub fn fit_within(size: egui::Vec2, edge: f32) -> egui::Vec2 {
@@ -237,13 +227,6 @@ mod tests {
             "application/pdf"
         );
         assert_eq!(tile_label(&attachment(Some(""), "", None)), "attachment");
-    }
-
-    #[test]
-    fn icons_follow_the_mime_category() {
-        assert_eq!(tile_icon("video/mp4"), "🎞");
-        assert_eq!(tile_icon("application/pdf"), "📄");
-        assert_eq!(tile_icon(""), "📄");
     }
 
     #[test]

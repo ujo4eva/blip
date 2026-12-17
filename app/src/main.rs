@@ -11,17 +11,22 @@ use eframe::egui;
 
 mod attachment_view;
 mod bookkeeping;
+mod icons;
 mod link_screen;
 mod reaction_view;
+mod theme;
+mod widgets;
 
 use attachment_view::{
-    fit_within, is_image, tile_icon, tile_label, ThumbnailState, Thumbnails, BUBBLE_IMAGE_EDGE,
+    fit_within, is_image, tile_label, ThumbnailState, Thumbnails, BUBBLE_IMAGE_EDGE,
 };
 use bookkeeping::{
     apply_reaction, push_message, set_attachment_path, set_status, unread_message_id, upsert_chat,
     ChatEntry,
 };
+use icons::{icon_button, mime_icon, paint_icon, Icon};
 use reaction_view::{display_emoji, group_reactions, pill_label, QUICK_REACTIONS};
+use theme::{bold_text, Palette, ThemeMode, ThemeState};
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
@@ -73,6 +78,8 @@ struct BlipApp {
     reacting_to: Option<(Thread, u64)>,
     /// Whether the collapsible group info panel is open for the selected group.
     show_group_info: bool,
+    /// Active color palette, user theme mode, and live Omarchy watcher.
+    theme: ThemeState,
 }
 
 /// Something a click inside the transcript asked for, applied after drawing
@@ -95,6 +102,7 @@ enum TranscriptAction {
 
 impl BlipApp {
     fn new(cc: &eframe::CreationContext, demo_mode: bool) -> Self {
+        let theme = ThemeState::init(&cc.egui_ctx);
         if demo_mode {
             let chats = demo::sample_chats()
                 .into_iter()
@@ -124,6 +132,7 @@ impl BlipApp {
                 thumbnails: Thumbnails::default(),
                 reacting_to: None,
                 show_group_info: false,
+                theme,
             };
         }
 
@@ -143,6 +152,7 @@ impl BlipApp {
             thumbnails: Thumbnails::default(),
             reacting_to: None,
             show_group_info: false,
+            theme,
         };
         app.connect(cc.egui_ctx.clone(), tx);
         app
@@ -483,21 +493,44 @@ impl BlipApp {
 
 impl eframe::App for BlipApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.theme.poll(ctx);
         self.pump_events();
         self.pump_picker();
         self.thumbnails.pump(ctx);
 
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("blip");
-                ui.separator();
-                ui.label(egui::RichText::new(&self.status).weak());
+        let palette = self.theme.palette;
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.panel)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.outline))
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(bold_text("blip", 16.0, palette.text));
+                    ui.add_space(6.0);
+                    let dot = status_dot_color(&self.status, &palette);
+                    widgets::status_pill(ui, dot, &self.status, &self.status, &palette);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let icon = match self.theme.mode {
+                            ThemeMode::Auto => Icon::Palette,
+                            ThemeMode::Dark => Icon::Moon,
+                            ThemeMode::Light => Icon::Sun,
+                        };
+                        let tooltip = self.theme.mode.label(self.theme.omarchy_active);
+                        if icon_button(ui, icon, 28.0, &palette, false, true, tooltip).clicked() {
+                            self.theme.cycle(ctx);
+                        }
+                    });
+                });
             });
-        });
-        egui::CentralPanel::default().show(ctx, |ui| match self.backend {
-            Backend::Demo | Backend::Live { .. } => self.show_chats(ui),
-            Backend::Unlinked => link_screen::show(ui, &self.status),
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.window))
+            .show(ctx, |ui| match self.backend {
+                Backend::Demo | Backend::Live { .. } => self.show_chats(ui),
+                Backend::Unlinked => link_screen::show(ui, &self.status),
+            });
     }
 }
 
@@ -550,23 +583,46 @@ impl BlipApp {
             ui.label("Select a chat");
             return;
         };
+        let palette = self.theme.palette;
         let mut actions = Vec::new();
         ui.vertical(|ui| {
             if let Some(chat) = self.chats.get(idx) {
                 ui.horizontal(|ui| {
-                    ui.heading(&chat.title);
+                    let key = chat.thread.to_string();
+                    widgets::avatar(
+                        ui,
+                        &key,
+                        &chat.title,
+                        chat.is_group,
+                        matches!(chat.thread, Thread::NoteToSelf),
+                        32.0,
+                        &palette,
+                    );
+                    ui.add_space(4.0);
+                    ui.label(bold_text(&chat.title, 16.0, palette.text));
                     if let Some(group) = &chat.group {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let arrow = if self.show_group_info { "▴" } else { "▾" };
                             let count = group.members.len();
                             let noun = if count == 1 { "member" } else { "members" };
-                            if ui
-                                .small_button(format!("{count} {noun} {arrow}"))
-                                .on_hover_text("Toggle group info")
-                                .clicked()
+                            let tip = format!("Group info ({count} {noun})");
+                            if icon_button(
+                                ui,
+                                Icon::Info,
+                                28.0,
+                                &palette,
+                                self.show_group_info,
+                                true,
+                                &tip,
+                            )
+                            .clicked()
                             {
                                 self.show_group_info = !self.show_group_info;
                             }
+                            ui.label(
+                                egui::RichText::new(format!("{count} {noun}"))
+                                    .size(12.0)
+                                    .color(palette.secondary),
+                            );
                         });
                     }
                 });
@@ -617,6 +673,7 @@ impl BlipApp {
                                     downloading,
                                     can_download,
                                     picker_open,
+                                    &palette,
                                     &mut actions,
                                 );
                             });
@@ -632,6 +689,7 @@ impl BlipApp {
     }
 
     fn show_composer(&mut self, ui: &mut egui::Ui) {
+        let palette = self.theme.palette;
         if let Some(path) = &self.staged {
             let name = path
                 .file_name()
@@ -639,18 +697,37 @@ impl BlipApp {
                 .unwrap_or_else(|| path.display().to_string());
             let mut unstage = false;
             ui.horizontal(|ui| {
-                ui.label(format!("{} {name}", tile_icon(content_type_for(path))));
-                ui.label(egui::RichText::new("the message becomes its caption").weak());
-                unstage = ui.small_button("✕").on_hover_text("Remove").clicked();
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    mime_icon(content_type_for(path)),
+                    palette.accent,
+                );
+                ui.label(bold_text(&name, 13.0, palette.text));
+                ui.label(
+                    egui::RichText::new("the message becomes its caption")
+                        .size(12.0)
+                        .color(palette.secondary),
+                );
+                unstage =
+                    icon_button(ui, Icon::Close, 22.0, &palette, false, true, "Remove").clicked();
             });
             if unstage {
                 self.staged = None;
             }
         }
         ui.horizontal(|ui| {
-            let attach = ui
-                .add_enabled(self.picker.is_none(), egui::Button::new("📎"))
-                .on_hover_text("Attach a file");
+            let attach = icon_button(
+                ui,
+                Icon::Paperclip,
+                30.0,
+                &palette,
+                false,
+                self.picker.is_none(),
+                "Attach a file",
+            );
             if attach.clicked() {
                 self.open_picker(ui.ctx());
             }
@@ -661,10 +738,10 @@ impl BlipApp {
                     } else {
                         "Type a message"
                     })
-                    .desired_width(ui.available_width() - 80.0),
+                    .desired_width((ui.available_width() - 42.0).max(80.0)),
             );
             let ready = !self.draft.trim().is_empty() || self.staged.is_some();
-            let send = ui.add_enabled(ready, egui::Button::new("Send"));
+            let send = icon_button(ui, Icon::Send, 30.0, &palette, ready, ready, "Send");
             let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if send.clicked() || (enter && ready) {
                 self.send_draft();
@@ -716,7 +793,24 @@ fn show_group_info_panel(ui: &mut egui::Ui, group: &GroupInfo) {
         });
 }
 
+/// Map the human status string to a semantic dot color.
+fn status_dot_color(status: &str, palette: &Palette) -> egui::Color32 {
+    if status.starts_with("error")
+        || status.starts_with("link failed")
+        || status.starts_with("core failed")
+    {
+        palette.danger
+    } else if status == "synced" || status.starts_with("linked") {
+        palette.success
+    } else if status == "demo mode" {
+        palette.accent
+    } else {
+        palette.warning
+    }
+}
+
 /// One message: sender, attachments, body, receipt glyph, and reactions.
+#[allow(clippy::too_many_arguments)]
 fn show_bubble(
     ui: &mut egui::Ui,
     message: &Message,
@@ -724,23 +818,26 @@ fn show_bubble(
     downloading: &HashSet<(Thread, u64, String)>,
     can_download: bool,
     picker_open: bool,
+    palette: &Palette,
     actions: &mut Vec<TranscriptAction>,
 ) {
     // Receipts only apply to our own sends.
     let status = message.status.filter(|_| message.outgoing);
     let fill = if message.outgoing {
-        ui.visuals().faint_bg_color
+        palette.bubble_out
     } else {
-        egui::Color32::TRANSPARENT
+        palette.bubble_in
     };
     egui::Frame::new()
         .fill(fill)
-        .inner_margin(egui::Margin::symmetric(6, 3))
-        .corner_radius(4.0)
+        .stroke(egui::Stroke::new(1.0_f32, palette.outline))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .corner_radius(10.0)
         // The frame inherits the side-aligned layout, so it hugs its content.
         .show(ui, |ui| {
             if let Some(name) = &message.sender_name {
-                ui.label(egui::RichText::new(name).strong());
+                let key = message.sender_aci.as_deref().unwrap_or(name);
+                ui.label(bold_text(name, 12.5, widgets::color_for_key(key, palette)));
             }
             for attachment in &message.attachments {
                 show_attachment(
@@ -750,6 +847,7 @@ fn show_bubble(
                     thumbnails,
                     downloading,
                     can_download,
+                    palette,
                     actions,
                 );
             }
@@ -761,15 +859,18 @@ fn show_bubble(
                 text.push_str(status.glyph());
             }
             if !text.is_empty() {
-                let mut label = egui::RichText::new(text);
-                if status == Some(MessageStatus::Read) {
-                    label = label.color(egui::Color32::LIGHT_BLUE);
-                }
-                ui.label(label);
+                let color = if status == Some(MessageStatus::Read) {
+                    palette.read
+                } else if message.outgoing {
+                    palette.bubble_out_text
+                } else {
+                    palette.text
+                };
+                ui.label(egui::RichText::new(text).color(color));
             }
         });
 
-    show_reactions(ui, message, picker_open, actions);
+    show_reactions(ui, message, picker_open, palette, actions);
 }
 
 /// Grouped reaction pills and the compact quick-react trigger below a bubble.
@@ -777,6 +878,7 @@ fn show_reactions(
     ui: &mut egui::Ui,
     message: &Message,
     picker_open: bool,
+    palette: &Palette,
     actions: &mut Vec<TranscriptAction>,
 ) {
     let pills = group_reactions(&message.reactions);
@@ -793,9 +895,19 @@ fn show_reactions(
 
     ui.with_layout(row_layout, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let trigger = ui
-            .small_button(if picker_open { "×" } else { "+" })
-            .on_hover_text("React");
+        let trigger = icon_button(
+            ui,
+            if picker_open {
+                Icon::Close
+            } else {
+                Icon::SmilePlus
+            },
+            22.0,
+            palette,
+            picker_open,
+            true,
+            "React",
+        );
         if trigger.clicked() {
             actions.push(TranscriptAction::ToggleQuickReact {
                 thread: message.thread.clone(),
@@ -806,7 +918,7 @@ fn show_reactions(
             let mut button = egui::Button::new(pill_label(pill)).small();
             if pill.reacted_by_us {
                 button = button
-                    .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.35))
+                    .fill(ui.visuals().selection.bg_fill)
                     .stroke(ui.visuals().selection.stroke);
             }
             if ui.add(button).on_hover_text(&pill.tooltip).clicked() {
@@ -826,10 +938,10 @@ fn show_reactions(
 
     if picker_open {
         egui::Frame::new()
-            .fill(ui.visuals().extreme_bg_color)
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .fill(palette.overlay)
+            .stroke(egui::Stroke::new(1.0_f32, palette.outline))
             .inner_margin(egui::Margin::symmetric(4, 2))
-            .corner_radius(4.0)
+            .corner_radius(8.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -859,6 +971,7 @@ fn show_reactions(
 
 /// An image inline once its bytes are local and decodable; otherwise a file
 /// tile with a download button while there is something to download.
+#[allow(clippy::too_many_arguments)]
 fn show_attachment(
     ui: &mut egui::Ui,
     message: &Message,
@@ -866,6 +979,7 @@ fn show_attachment(
     thumbnails: &mut Thumbnails,
     downloading: &HashSet<(Thread, u64, String)>,
     can_download: bool,
+    palette: &Palette,
     actions: &mut Vec<TranscriptAction>,
 ) {
     if let Some(path) = &attachment.local_path {
@@ -888,19 +1002,23 @@ fn show_attachment(
     }
 
     ui.horizontal(|ui| {
-        ui.label(format!(
-            "{} {}",
-            tile_icon(&attachment.content_type),
-            tile_label(attachment)
-        ));
+        let (icon_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+        paint_icon(
+            ui.painter(),
+            icon_rect,
+            mime_icon(&attachment.content_type),
+            palette.accent,
+        );
+        ui.label(tile_label(attachment));
         if attachment.local_path.is_some() {
-            ui.label(egui::RichText::new("saved").weak()).on_hover_text(
-                attachment
-                    .local_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-            );
+            ui.label(egui::RichText::new("saved").color(palette.secondary))
+                .on_hover_text(
+                    attachment
+                        .local_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                );
             return;
         }
         let Some(digest) = attachment.digest.clone() else {
@@ -909,7 +1027,9 @@ fn show_attachment(
         let key = (message.thread.clone(), message.id, digest);
         if downloading.contains(&key) {
             ui.spinner();
-        } else if can_download && ui.small_button("Download").clicked() {
+        } else if can_download
+            && icon_button(ui, Icon::Download, 24.0, palette, false, true, "Download").clicked()
+        {
             let (thread, message_id, digest) = key;
             actions.push(TranscriptAction::Download {
                 thread,
