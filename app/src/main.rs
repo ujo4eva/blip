@@ -14,7 +14,9 @@ mod bookkeeping;
 mod icons;
 mod link_screen;
 mod reaction_view;
+mod sidebar;
 mod theme;
+mod time_fmt;
 mod widgets;
 
 use attachment_view::{
@@ -22,17 +24,19 @@ use attachment_view::{
 };
 use bookkeeping::{
     apply_reaction, push_message, set_attachment_path, set_status, unread_message_id, upsert_chat,
-    ChatEntry,
+    ChatEntry, ChatFilter,
 };
 use icons::{icon_button, mime_icon, paint_icon, Icon};
 use reaction_view::{display_emoji, group_reactions, pill_label, QUICK_REACTIONS};
-use theme::{bold_text, Palette, ThemeMode, ThemeState};
+use sidebar::SidebarAction;
+use theme::{bold_text, Palette, ThemeState};
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 640.0])
+            .with_inner_size([1080.0, 720.0])
+            .with_min_inner_size([640.0, 440.0])
             .with_title("blip"),
         ..Default::default()
     };
@@ -80,6 +84,13 @@ struct BlipApp {
     show_group_info: bool,
     /// Active color palette, user theme mode, and live Omarchy watcher.
     theme: ThemeState,
+    /// Sidebar search query.
+    search: String,
+    /// Sidebar filter chip selection.
+    filter: ChatFilter,
+    /// True after initial bootstrap sync finishes; only messages arriving
+    /// afterwards bump unread badges.
+    synced: bool,
 }
 
 /// Something a click inside the transcript asked for, applied after drawing
@@ -104,7 +115,7 @@ impl BlipApp {
     fn new(cc: &eframe::CreationContext, demo_mode: bool) -> Self {
         let theme = ThemeState::init(&cc.egui_ctx);
         if demo_mode {
-            let chats = demo::sample_chats()
+            let mut chats: Vec<ChatEntry> = demo::sample_chats()
                 .into_iter()
                 .map(|chat| {
                     let messages = demo::sample_messages(&chat.thread);
@@ -114,14 +125,24 @@ impl BlipApp {
                         is_group: chat.is_group,
                         group: chat.group,
                         messages,
+                        unread_count: 0,
                     }
                 })
                 .collect();
+            // Seed a realistic unread badge on the demo group so the sidebar
+            // chip & pill are visible immediately in --demo.
+            if let Some(group) = chats.iter_mut().find(|c| c.is_group) {
+                group.unread_count = 2;
+            }
+            let default_selected = chats
+                .iter()
+                .position(|c| matches!(c.thread, Thread::Contact(_)))
+                .or(Some(0));
             let (_tx, rx) = mpsc::channel();
             return Self {
                 backend: Backend::Demo,
                 chats,
-                selected: Some(0),
+                selected: default_selected,
                 draft: String::new(),
                 status: "demo mode".into(),
                 inbox: Arc::new(Mutex::new(rx)),
@@ -133,6 +154,9 @@ impl BlipApp {
                 reacting_to: None,
                 show_group_info: false,
                 theme,
+                search: String::new(),
+                filter: ChatFilter::All,
+                synced: true,
             };
         }
 
@@ -153,6 +177,9 @@ impl BlipApp {
             reacting_to: None,
             show_group_info: false,
             theme,
+            search: String::new(),
+            filter: ChatFilter::All,
+            synced: false,
         };
         app.connect(cc.egui_ctx.clone(), tx);
         app
@@ -209,13 +236,17 @@ impl BlipApp {
             }
             Event::Message(message) => {
                 let thread = message.thread.clone();
-                if message.outgoing && self.status.starts_with("sending ") {
+                let outgoing = message.outgoing;
+                if outgoing && self.status.starts_with("sending ") {
                     self.status = "synced".into();
                 }
-                push_message(&mut self.chats, message);
-                // A new message in the open chat is read by definition.
+                let (idx, inserted) = push_message(&mut self.chats, message);
+                // A new message in the open chat is read by definition; live
+                // inbound messages for other chats increment their unread badge.
                 if self.selected_thread() == Some(&thread) {
                     self.mark_read(&thread);
+                } else if inserted && !outgoing && self.synced {
+                    self.chats[idx].unread_count += 1;
                 }
             }
             Event::Status {
@@ -248,6 +279,7 @@ impl BlipApp {
                 );
             }
             Event::Synced => {
+                self.synced = true;
                 self.status = "synced".into();
             }
             Event::AttachmentReady {
@@ -489,6 +521,19 @@ impl BlipApp {
             });
         }
     }
+    fn select_chat(&mut self, idx: usize) {
+        if idx >= self.chats.len() {
+            return;
+        }
+        if self.selected != Some(idx) {
+            self.reacting_to = None;
+            self.show_group_info = false;
+        }
+        self.selected = Some(idx);
+        self.chats[idx].unread_count = 0;
+        let thread = self.chats[idx].thread.clone();
+        self.mark_read(&thread);
+    }
 }
 
 impl eframe::App for BlipApp {
@@ -499,85 +544,44 @@ impl eframe::App for BlipApp {
         self.thumbnails.pump(ctx);
 
         let palette = self.theme.palette;
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.panel)
-                    .stroke(egui::Stroke::new(1.0_f32, palette.outline))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(bold_text("blip", 16.0, palette.text));
-                    ui.add_space(6.0);
-                    let dot = status_dot_color(&self.status, &palette);
-                    widgets::status_pill(ui, dot, &self.status, &self.status, &palette);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let icon = match self.theme.mode {
-                            ThemeMode::Auto => Icon::Palette,
-                            ThemeMode::Dark => Icon::Moon,
-                            ThemeMode::Light => Icon::Sun,
-                        };
-                        let tooltip = self.theme.mode.label(self.theme.omarchy_active);
-                        if icon_button(ui, icon, 28.0, &palette, false, true, tooltip).clicked() {
-                            self.theme.cycle(ctx);
-                        }
-                    });
-                });
-            });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette.window))
-            .show(ctx, |ui| match self.backend {
-                Backend::Demo | Backend::Live { .. } => self.show_chats(ui),
-                Backend::Unlinked => link_screen::show(ui, &self.status),
-            });
+        match self.backend {
+            Backend::Demo | Backend::Live { .. } => {
+                let sidebar_action = sidebar::show(
+                    ctx,
+                    &self.chats,
+                    self.selected,
+                    &mut self.search,
+                    &mut self.filter,
+                    &self.status,
+                    self.theme.mode,
+                    self.theme.omarchy_active,
+                    &palette,
+                );
+                if let Some(action) = sidebar_action {
+                    match action {
+                        SidebarAction::SelectChat(idx) => self.select_chat(idx),
+                        SidebarAction::CycleTheme => self.theme.cycle(ctx),
+                    }
+                }
+                let palette = self.theme.palette;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(palette.chat)
+                            .inner_margin(egui::Margin::symmetric(12, 8)),
+                    )
+                    .show(ctx, |ui| self.show_thread(ui));
+            }
+            Backend::Unlinked => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(palette.window))
+                    .show(ctx, |ui| link_screen::show(ui, &self.status));
+            }
+        }
     }
 }
 
 impl BlipApp {
-    fn show_chats(&mut self, ui: &mut egui::Ui) {
-        // The click is collected here and applied afterwards: the loop below
-        // borrows `self.chats` while `mark_read` needs all of `self`.
-        let mut clicked: Option<usize> = None;
-        // A horizontal layout only offers its children one row of height,
-        // so the thread column is given the panel's full height explicitly.
-        let height = ui.available_height();
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(220.0, ui.available_height()),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    for (idx, chat) in self.chats.iter().enumerate() {
-                        let is_selected = self.selected == Some(idx);
-                        let label = if chat.is_group {
-                            format!("{} · group", chat.title)
-                        } else {
-                            chat.title.clone()
-                        };
-                        if ui.selectable_label(is_selected, label).clicked() {
-                            clicked = Some(idx);
-                        }
-                    }
-                },
-            );
-            ui.separator();
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(ui.available_width(), height),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| self.show_thread(ui),
-            );
-        });
-        if let Some(idx) = clicked {
-            if self.selected != Some(idx) {
-                self.reacting_to = None;
-                self.show_group_info = false;
-            }
-            self.selected = Some(idx);
-            let thread = self.chats[idx].thread.clone();
-            self.mark_read(&thread);
-        }
-    }
-
     fn show_thread(&mut self, ui: &mut egui::Ui) {
         let Some(idx) = self.selected else {
             ui.label("Select a chat");
@@ -791,22 +795,6 @@ fn show_group_info_panel(ui: &mut egui::Ui, group: &GroupInfo) {
                 );
             }
         });
-}
-
-/// Map the human status string to a semantic dot color.
-fn status_dot_color(status: &str, palette: &Palette) -> egui::Color32 {
-    if status.starts_with("error")
-        || status.starts_with("link failed")
-        || status.starts_with("core failed")
-    {
-        palette.danger
-    } else if status == "synced" || status.starts_with("linked") {
-        palette.success
-    } else if status == "demo mode" {
-        palette.accent
-    } else {
-        palette.warning
-    }
 }
 
 /// One message: sender, attachments, body, receipt glyph, and reactions.
