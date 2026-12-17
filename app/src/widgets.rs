@@ -3,7 +3,7 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, Vec2};
 
 use crate::icons::{paint_icon, Icon};
-use crate::theme::{mix, Palette, FONT_BOLD};
+use crate::theme::{bold_text, mix, Palette, FONT_BOLD};
 
 /// Extract 1–2 uppercase initials from a contact or group display name.
 pub fn initials(name: &str) -> String {
@@ -78,26 +78,109 @@ pub fn avatar(
     response
 }
 
+/// Pill-shaped filter chip (e.g. `All`, `Unread 2`, `Groups`).
+pub fn filter_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    count: Option<usize>,
+    selected: bool,
+    palette: &Palette,
+) -> egui::Response {
+    let text = match count {
+        Some(n) if n > 0 => format!("{label} {n}"),
+        _ => label.to_string(),
+    };
+    let fill = if selected {
+        mix(
+            palette.panel,
+            palette.accent,
+            if palette.dark { 0.24 } else { 0.15 },
+        )
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.75))
+    } else {
+        Stroke::new(1.0_f32, palette.outline)
+    };
+    let fg = if selected {
+        if palette.dark {
+            mix(palette.accent, Color32::WHITE, 0.35)
+        } else {
+            palette.accent
+        }
+    } else {
+        palette.secondary
+    };
+
+    let button = egui::Button::new(bold_text(text, 12.0, fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(14))
+        .min_size(Vec2::new(0.0, 26.0));
+
+    ui.add(button)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Compact unread count badge pill drawn in the chat list row.
+pub fn unread_badge(ui: &mut egui::Ui, count: usize, palette: &Palette) {
+    if count == 0 {
+        return;
+    }
+    let label = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+    let font = FontId::new(11.0, FontFamily::Name(FONT_BOLD.into()));
+    let galley = ui.painter().layout_no_wrap(label, font, palette.on_accent);
+    let height = 20.0;
+    let width = (galley.size().x + 12.0).max(height);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), palette.accent);
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, palette.on_accent);
+    }
+}
+
 /// Small colored dot + subtle text pill for connection status.
 pub fn status_pill(ui: &mut egui::Ui, dot: Color32, text: &str, tooltip: &str, palette: &Palette) {
-    let response = egui::Frame::new()
-        .fill(palette.surface)
-        .stroke(Stroke::new(1.0_f32, palette.outline))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(7, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.5, dot);
-                ui.label(
-                    egui::RichText::new(text)
-                        .size(11.5)
-                        .color(palette.secondary),
-                );
-            });
-        })
-        .response;
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, palette.secondary);
+    let dot_d = 7.0;
+    let gap = 6.0;
+    let pad_x = 9.0;
+    let height = 22.0;
+    let width = pad_x * 2.0 + dot_d + gap + galley.size().x;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(11),
+            palette.surface,
+            Stroke::new(1.0_f32, palette.outline),
+            egui::StrokeKind::Inside,
+        );
+        let dot_center = egui::pos2(rect.left() + pad_x + dot_d * 0.5, rect.center().y);
+        painter.circle_filled(dot_center, dot_d * 0.5, dot);
+        let text_pos = egui::pos2(
+            rect.left() + pad_x + dot_d + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, palette.secondary);
+    }
+
     if !tooltip.is_empty() {
         response.on_hover_text(tooltip);
     }

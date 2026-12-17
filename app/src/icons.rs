@@ -9,9 +9,12 @@ use crate::theme::Palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    Search,
     Paperclip,
     Send,
     Download,
+    Check,
+    CheckDouble,
     Users,
     Info,
     Close,
@@ -36,6 +39,10 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
     let p = |x: f32, y: f32| Pos2::new(c.x + x * s, c.y + y * s);
 
     match icon {
+        Icon::Search => {
+            painter.circle_stroke(p(-0.08, -0.08), s * 0.28, stroke);
+            painter.line_segment([p(0.13, 0.13), p(0.36, 0.36)], stroke);
+        }
         Icon::Paperclip => {
             let pts = [
                 p(0.24, -0.14),
@@ -71,6 +78,17 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(-0.32, 0.22), p(-0.32, 0.34)], stroke);
             painter.line_segment([p(-0.32, 0.34), p(0.32, 0.34)], stroke);
             painter.line_segment([p(0.32, 0.34), p(0.32, 0.22)], stroke);
+        }
+        Icon::Check => {
+            painter.line_segment([p(-0.32, 0.02), p(-0.08, 0.26)], stroke);
+            painter.line_segment([p(-0.08, 0.26), p(0.34, -0.24)], stroke);
+        }
+        Icon::CheckDouble => {
+            let thin = Stroke::new((s * 0.095).clamp(1.2, 1.9), color);
+            painter.line_segment([p(-0.44, 0.02), p(-0.22, 0.25)], thin);
+            painter.line_segment([p(-0.22, 0.25), p(0.16, -0.23)], thin);
+            painter.line_segment([p(-0.04, 0.17), p(0.05, 0.25)], thin);
+            painter.line_segment([p(0.05, 0.25), p(0.44, -0.23)], thin);
         }
         Icon::Users => {
             // Front person

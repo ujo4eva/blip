@@ -10,6 +10,15 @@
 
 use blip_core::{Chat, GroupInfo, Message, MessageStatus, Reaction, Thread};
 
+/// Sidebar filter chip selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatFilter {
+    #[default]
+    All,
+    Unread,
+    Groups,
+}
+
 /// One row in the sidebar, plus the messages it holds.
 pub struct ChatEntry {
     pub thread: Thread,
@@ -17,6 +26,7 @@ pub struct ChatEntry {
     pub is_group: bool,
     pub group: Option<GroupInfo>,
     pub messages: Vec<Message>,
+    pub unread_count: usize,
 }
 
 /// Add a chat if it isn't in the list yet, or refresh its title and group
@@ -39,6 +49,7 @@ pub fn upsert_chat(chats: &mut Vec<ChatEntry>, chat: Chat) {
         is_group: chat.is_group,
         group: chat.group,
         messages: Vec::new(),
+        unread_count: 0,
     });
 }
 
@@ -81,7 +92,9 @@ fn refresh_participant_names(entry: &mut ChatEntry) {
 
 /// Add a message to its thread, creating the thread if it is new.
 /// Messages already present (same `id`) are dropped.
-pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) {
+/// Returns `(chat_index, inserted)` so callers can update unread state for
+/// genuinely new live inbound messages.
+pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) -> (usize, bool) {
     let idx = match chats
         .iter()
         .position(|entry| entry.thread == message.thread)
@@ -104,6 +117,7 @@ pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) {
                 is_group: matches!(message.thread, Thread::Group(_)),
                 group: None,
                 messages: Vec::new(),
+                unread_count: 0,
             });
             chats.len() - 1
         }
@@ -115,7 +129,118 @@ pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) {
         .all(|existing| existing.id != message.id)
     {
         entry.messages.push(message);
+        (idx, true)
+    } else {
+        (idx, false)
     }
+}
+
+/// Newest message timestamp in a chat (`0` when empty), used for sorting.
+pub fn last_activity_ts(entry: &ChatEntry) -> u64 {
+    entry
+        .messages
+        .iter()
+        .map(|m| m.sent_at.max(m.id))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Indices into `chats` matching `filter` and case-insensitive `query`,
+/// sorted by most recent activity descending (with original order as tie-breaker).
+pub fn visible_chat_indices(chats: &[ChatEntry], query: &str, filter: ChatFilter) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    let mut indices: Vec<usize> = chats
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| match filter {
+            ChatFilter::All => true,
+            ChatFilter::Unread => entry.unread_count > 0,
+            ChatFilter::Groups => entry.is_group,
+        })
+        .filter(|(_, entry)| {
+            if needle.is_empty() {
+                return true;
+            }
+            if entry.title.to_lowercase().contains(&needle) {
+                return true;
+            }
+            if let Some(group) = &entry.group {
+                if group
+                    .members
+                    .iter()
+                    .any(|m| m.name.to_lowercase().contains(&needle))
+                {
+                    return true;
+                }
+            }
+            let (_, preview) = chat_preview(entry);
+            preview.to_lowercase().contains(&needle)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    indices.sort_by(|&a, &b| {
+        last_activity_ts(&chats[b])
+            .cmp(&last_activity_ts(&chats[a]))
+            .then_with(|| a.cmp(&b))
+    });
+    indices
+}
+
+/// Single-line preview and optional outgoing delivery status for a chat row.
+pub fn chat_preview(entry: &ChatEntry) -> (Option<MessageStatus>, String) {
+    let Some(last) = entry.messages.last() else {
+        return (None, String::new());
+    };
+    let status = last.status.filter(|_| last.outgoing);
+    let collapsed = collapse_whitespace(&last.body);
+
+    let content = if !collapsed.is_empty() {
+        if let Some(att) = last.attachments.first() {
+            format!("{}: {collapsed}", attachment_preview_label(att))
+        } else {
+            collapsed
+        }
+    } else if let Some(att) = last.attachments.first() {
+        attachment_preview_label(att)
+    } else {
+        String::new()
+    };
+
+    let preview = if entry.is_group && !last.outgoing {
+        if let Some(sender) = last.sender_name.as_deref().filter(|s| !s.is_empty()) {
+            let short = sender.split_whitespace().next().unwrap_or(sender);
+            if content.is_empty() {
+                short.to_string()
+            } else {
+                format!("{short}: {content}")
+            }
+        } else {
+            content
+        }
+    } else {
+        content
+    };
+
+    (status, preview)
+}
+
+fn attachment_preview_label(att: &blip_core::model::Attachment) -> String {
+    match att.content_type.split('/').next().unwrap_or_default() {
+        "image" => "Photo".to_string(),
+        "video" => "Video".to_string(),
+        "audio" => "Audio".to_string(),
+        _ => att
+            .file_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or("File")
+            .to_string(),
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Apply a delivery/read status to one of our outgoing messages.
@@ -280,6 +405,7 @@ mod tests {
             is_group: false,
             group: None,
             messages: Vec::new(),
+            unread_count: 0,
         }];
         let peer = Thread::Contact(ACI.into());
         chats.push(ChatEntry {
@@ -288,6 +414,7 @@ mod tests {
             is_group: false,
             group: None,
             messages: Vec::new(),
+            unread_count: 0,
         });
 
         push_message(&mut chats, message(peer.clone(), 2, "second", Some(ACI)));
@@ -325,6 +452,7 @@ mod tests {
             title: "Peer".into(),
             is_group: false,
             group: None,
+            unread_count: 0,
             messages: vec![
                 message(Thread::Contact(ACI.into()), 1, "text", Some(ACI)),
                 {
@@ -428,6 +556,7 @@ mod tests {
             is_group: false,
             group: None,
             messages: Vec::new(),
+            unread_count: 0,
         }];
         let sent = message(Thread::Contact(ACI.into()), 42, "mine", None);
 
@@ -462,6 +591,7 @@ mod tests {
             is_group: false,
             group: None,
             messages,
+            unread_count: 0,
         }]
     }
 
@@ -626,5 +756,130 @@ mod tests {
         apply_reaction(&mut chats, &thread, 999, ours("🔥"), false);
         apply_reaction(&mut chats, &Thread::NoteToSelf, 10, ours("🔥"), false);
         assert_eq!(chats[0].messages[0].reactions, vec![theirs("😂")]);
+    }
+
+    #[test]
+    fn visible_chats_sorts_by_activity_and_filters_by_chip_and_query() {
+        let mut chats = vec![
+            ChatEntry {
+                thread: Thread::NoteToSelf,
+                title: "Note to Self".into(),
+                is_group: false,
+                group: None,
+                messages: vec![outgoing_message(100, Some(MessageStatus::Read))],
+                unread_count: 0,
+            },
+            ChatEntry {
+                thread: Thread::Group([9u8; 32]),
+                title: "Rust Berlin".into(),
+                is_group: true,
+                group: None,
+                messages: vec![message(
+                    Thread::Group([9u8; 32]),
+                    500,
+                    "Meeting at 6",
+                    Some("ada"),
+                )],
+                unread_count: 3,
+            },
+            ChatEntry {
+                thread: Thread::Contact(ACI.into()),
+                title: "Ada Lovelace".into(),
+                is_group: false,
+                group: None,
+                messages: vec![message(
+                    Thread::Contact(ACI.into()),
+                    300,
+                    "Engine works",
+                    Some(ACI),
+                )],
+                unread_count: 0,
+            },
+        ];
+
+        assert_eq!(
+            visible_chat_indices(&chats, "", ChatFilter::All),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            visible_chat_indices(&chats, "", ChatFilter::Unread),
+            vec![1]
+        );
+        assert_eq!(
+            visible_chat_indices(&chats, "", ChatFilter::Groups),
+            vec![1]
+        );
+        assert_eq!(
+            visible_chat_indices(&chats, "ada", ChatFilter::All),
+            vec![1, 2]
+        );
+        chats[0].unread_count = 1;
+        assert_eq!(
+            visible_chat_indices(&chats, "note", ChatFilter::Unread),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn chat_preview_formats_multiline_group_sender_and_attachments() {
+        use blip_core::model::Attachment;
+
+        let group = ChatEntry {
+            thread: Thread::Group([1u8; 32]),
+            title: "Club".into(),
+            is_group: true,
+            group: None,
+            unread_count: 0,
+            messages: vec![Message {
+                thread: Thread::Group([1u8; 32]),
+                id: 1,
+                sender_aci: Some("ada".into()),
+                sender_name: Some("Ada Lovelace".into()),
+                body: "First line\n  second line".into(),
+                outgoing: false,
+                status: None,
+                sent_at: 1,
+                attachments: Vec::new(),
+                reactions: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            chat_preview(&group),
+            (None, "Ada: First line second line".into())
+        );
+
+        let photo_only = ChatEntry {
+            thread: Thread::NoteToSelf,
+            title: "Note to Self".into(),
+            is_group: false,
+            group: None,
+            unread_count: 0,
+            messages: vec![Message {
+                thread: Thread::NoteToSelf,
+                id: 2,
+                sender_aci: None,
+                sender_name: None,
+                body: String::new(),
+                outgoing: true,
+                status: Some(MessageStatus::Delivered),
+                sent_at: 2,
+                attachments: vec![Attachment {
+                    content_type: "image/png".into(),
+                    file_name: Some("sunset.png".into()),
+                    size: Some(1234),
+                    width: None,
+                    height: None,
+                    caption: None,
+                    digest: None,
+                    local_path: None,
+                    flags: 0,
+                }],
+                reactions: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            chat_preview(&photo_only),
+            (Some(MessageStatus::Delivered), "Photo".into())
+        );
     }
 }
