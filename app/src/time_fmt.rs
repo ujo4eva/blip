@@ -9,6 +9,12 @@ use chrono::{DateTime, Datelike, Duration, Local, TimeZone};
 /// Minimum value treated as a real Unix-epoch millisecond timestamp (Sep 2001).
 const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
 
+/// Demo fixtures use small integers (`1_000`, `1_060`, …). Twenty raw units
+/// are one minute, so the fixture step of 60 is a 3-minute gap and still
+/// falls inside the 5-minute bubble-grouping window. A divisor of 10 mapped
+/// that same step to 6 minutes, so Note to Self never grouped in `--demo`.
+const DEMO_UNITS_PER_MINUTE: i64 = 20;
+
 /// Resolve a Signal `sent_at` timestamp (or small demo offset) to a local time.
 pub fn resolve_local_time(sent_at: u64, now: DateTime<Local>) -> Option<DateTime<Local>> {
     if sent_at == 0 {
@@ -18,9 +24,10 @@ pub fn resolve_local_time(sent_at: u64, now: DateTime<Local>) -> Option<DateTime
         let millis = i64::try_from(sent_at).ok()?;
         return Local.timestamp_millis_opt(millis).single();
     }
-    // Small synthetic demo timestamps (e.g., 1000..2060): map near `now` so
+    // Small synthetic demo timestamps (e.g., 1000..2090): map near `now` so
     // each demo chat displays distinct, recent, realistic times.
-    let minutes_ago = (3_000_i64.saturating_sub(sent_at as i64)).clamp(1, 3_000) / 10;
+    let minutes_ago =
+        (3_000_i64.saturating_sub(sent_at as i64)).clamp(1, 3_000) / DEMO_UNITS_PER_MINUTE;
     Some(now - Duration::minutes(minutes_ago))
 }
 
@@ -91,7 +98,8 @@ pub fn same_calendar_day(a: u64, b: u64, now: DateTime<Local>) -> bool {
 pub fn within_grouping_window(prev: u64, curr: u64, now: DateTime<Local>) -> bool {
     match (resolve_local_time(prev, now), resolve_local_time(curr, now)) {
         (Some(a), Some(b)) => (b - a).num_seconds().abs() <= 5 * 60,
-        _ => true,
+        // Missing timestamps must not glue unrelated bubbles together.
+        _ => false,
     }
 }
 
@@ -162,5 +170,21 @@ mod tests {
         assert!(within_grouping_window(today_a, today_b, now));
         assert!(!within_grouping_window(yesterday, today_a, now));
         assert_eq!(format_message_time(today_a, now), "7:10 PM");
+        assert!(!within_grouping_window(0, today_a, now));
+        assert!(!within_grouping_window(0, 0, now));
+    }
+
+    #[test]
+    fn demo_offset_steps_stay_inside_the_five_minute_group() {
+        let now = fixed_now();
+        assert!(
+            within_grouping_window(1_000, 1_060, now),
+            "a 60-unit demo step is 3 minutes, not 6"
+        );
+        assert!(
+            !within_grouping_window(1_000, 1_120, now),
+            "two steps is 6 minutes and must not group directly"
+        );
+        assert!(same_calendar_day(1_000, 2_090, now));
     }
 }

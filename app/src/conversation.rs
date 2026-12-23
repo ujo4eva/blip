@@ -14,14 +14,15 @@ use crate::attachment_view::{
     attachment_name, attachment_subtitle, fit_within, format_size, is_image, tile_label,
     ThumbnailState, Thumbnails, BUBBLE_IMAGE_EDGE,
 };
-use crate::bookkeeping::ChatEntry;
+use crate::bookkeeping::{participant_label, transcript_indices, ChatEntry};
+use crate::composer::enter_sends;
 use crate::icons::{icon_button, mime_icon, paint_icon, Icon};
 use crate::reaction_view::{display_emoji, group_reactions, pill_label, QUICK_REACTIONS};
 use crate::theme::{bold_text, mix, Palette};
 use crate::time_fmt::{
     date_divider_label, format_message_time, same_calendar_day, within_grouping_window,
 };
-use crate::widgets;
+use crate::widgets::{self, count_label};
 
 /// Image open in the full-window lightbox overlay.
 #[derive(Debug, Clone)]
@@ -82,6 +83,7 @@ pub fn show(
     can_download: bool,
     reacting_to: Option<&(Thread, u64)>,
     show_group_info: bool,
+    block_submit: bool,
     palette: &Palette,
 ) -> Vec<ConversationAction> {
     let mut actions = Vec::new();
@@ -101,9 +103,11 @@ pub fn show(
         .show_inside(ui, |ui| {
             show_composer(
                 ui,
+                &chat.thread,
                 draft,
                 staged,
                 picker_open_dialog,
+                block_submit,
                 thumbnails,
                 palette,
                 &mut actions,
@@ -154,9 +158,14 @@ pub fn show(
                     let max_bubble_w = (content_w * 0.68).clamp(220.0, 540.0);
                     ui.add_space(4.0);
 
-                    for (i, message) in chat.messages.iter().enumerate() {
-                        let prev = i.checked_sub(1).and_then(|p| chat.messages.get(p));
-                        let next = chat.messages.get(i + 1);
+                    let order = transcript_indices(&chat.messages);
+                    for (pos, &i) in order.iter().enumerate() {
+                        let message = &chat.messages[i];
+                        let prev = pos
+                            .checked_sub(1)
+                            .and_then(|p| order.get(p))
+                            .map(|&p| &chat.messages[p]);
+                        let next = order.get(pos + 1).map(|&n| &chat.messages[n]);
 
                         // Date divider when day changes or on first message.
                         let show_date = match prev {
@@ -165,7 +174,7 @@ pub fn show(
                         };
                         if show_date {
                             if let Some(label) = date_divider_label(message.sent_at, now) {
-                                if i > 0 {
+                                if pos > 0 {
                                     ui.add_space(10.0);
                                 }
                                 show_date_divider(ui, &label, palette);
@@ -176,7 +185,7 @@ pub fn show(
                         let grouped_prev = prev.is_some_and(|p| messages_grouped(p, message, now));
                         let grouped_next = next.is_some_and(|n| messages_grouped(message, n, now));
 
-                        if i > 0 && !show_date {
+                        if pos > 0 && !show_date {
                             ui.add_space(if grouped_prev { 3.0 } else { 10.0 });
                         }
 
@@ -235,9 +244,7 @@ fn show_header(
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(bold_text(&chat.title, 15.5, palette.text));
                     let subtitle = if let Some(group) = &chat.group {
-                        let count = group.members.len();
-                        let noun = if count == 1 { "member" } else { "members" };
-                        format!("{count} {noun}")
+                        count_label(group.members.len(), "member", "members")
                     } else if matches!(chat.thread, Thread::NoteToSelf) {
                         "Notes to yourself".to_string()
                     } else if chat.is_group {
@@ -453,10 +460,15 @@ fn show_bubble_frame(
 
                 // Show colored sender name only for first inbound message in a group run.
                 if is_group && !message.outgoing && !grouped_prev {
-                    if let Some(name) = message.sender_name.as_deref().filter(|n| !n.is_empty()) {
-                        let key = message.sender_aci.as_deref().unwrap_or(name);
-                        ui.label(bold_text(name, 12.5, widgets::color_for_key(key, palette)));
-                    }
+                    let aci = message.sender_aci.as_deref().unwrap_or("");
+                    let label =
+                        participant_label(message.sender_name.as_deref().unwrap_or(""), aci);
+                    let key = if aci.is_empty() { label.as_str() } else { aci };
+                    ui.label(bold_text(
+                        &label,
+                        12.5,
+                        widgets::color_for_key(key, palette),
+                    ));
                 }
 
                 // Attachments (inline photos + structured file cards).
@@ -824,23 +836,38 @@ fn show_reactions_below(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_composer(
     ui: &mut egui::Ui,
+    thread: &Thread,
     draft: &mut String,
     staged: Option<&Path>,
     picker_open_dialog: bool,
+    block_submit: bool,
     thumbnails: &mut Thumbnails,
     palette: &Palette,
     actions: &mut Vec<ConversationAction>,
 ) {
-    let composer_id = Id::new("blip_composer_input");
-    let ready = !draft.trim().is_empty() || staged.is_some();
+    // Salt the editor id with the thread. One global id kept the previous
+    // chat's cursor and, with a shared buffer, its text.
+    let composer_id = Id::new(("blip_composer_input", thread));
+    let has_body = !draft.trim().is_empty();
+    let ready = has_body || staged.is_some();
 
-    // Intercept bare Enter before TextEdit inserts a newline (Shift+Enter passes through).
+    // Intercept bare Enter before TextEdit inserts a newline. Shift+Enter must
+    // not be consumed: egui's `Modifiers::NONE` match ignores an extra Shift.
+    // A lightbox swallows Enter so the composer underneath doesn't send.
     let focused = ui.ctx().memory(|m| m.focused() == Some(composer_id));
     let send_on_enter = focused
         && ui.ctx().input_mut(|i| {
-            !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            if block_submit {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                return false;
+            }
+            if !enter_sends(i.modifiers.shift, has_body, staged.is_some()) {
+                return false;
+            }
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
         });
 
     egui::Frame::new()
@@ -1044,14 +1071,15 @@ fn show_composer(
 }
 
 /// Full-window dark scrim overlay for viewing an inline photo at full size.
-/// Returns `true` when dismissed (`Esc`, close button, or clicking the backdrop).
+/// Returns `true` when dismissed (close button or clicking the backdrop).
+/// Escape is handled by the window so it dismisses only this layer.
 pub fn show_lightbox(
     ctx: &egui::Context,
     item: &LightboxImage,
     thumbnails: &mut Thumbnails,
     palette: &Palette,
 ) -> bool {
-    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut close = false;
 
     egui::Area::new(Id::new("image_lightbox_overlay"))
         .order(egui::Order::Foreground)
@@ -1114,8 +1142,15 @@ pub fn show_lightbox(
             ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                 ui.centered_and_justified(|ui| match thumbnails.get(ctx, &item.path) {
                     ThumbnailState::Ready(tex) => {
-                        let max_edge = body_rect.width().min(body_rect.height()).max(120.0);
                         let tex_size = tex.size_vec2();
+                        if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+                            ui.label(
+                                egui::RichText::new("Unable to preview image")
+                                    .color(Color32::WHITE),
+                            );
+                            return;
+                        }
+                        let max_edge = body_rect.width().min(body_rect.height()).max(120.0);
                         let scale = (body_rect.width() / tex_size.x)
                             .min(body_rect.height() / tex_size.y)
                             .min(max_edge / tex_size.x.max(tex_size.y))
@@ -1181,5 +1216,31 @@ mod tests {
         assert!(!messages_grouped(&b, &c, now), "over 5 min apart");
         assert!(!messages_grouped(&a, &d, now), "different sender");
         assert!(!messages_grouped(&a, &e, now), "different direction");
+    }
+
+    #[test]
+    fn demo_note_to_self_steps_group_and_zero_timestamps_do_not() {
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 17, 19, 30, 0)
+            .single()
+            .unwrap();
+        let a = sample_msg(true, None, 1_000);
+        let b = sample_msg(true, None, 1_060);
+        let c = sample_msg(true, None, 1_120);
+        assert!(messages_grouped(&a, &b, now));
+        assert!(messages_grouped(&b, &c, now));
+        assert!(!messages_grouped(&a, &c, now));
+
+        let blank = sample_msg(true, None, 0);
+        assert!(!messages_grouped(&blank, &blank, now));
+    }
+
+    #[test]
+    fn transcript_order_is_chronological_even_when_stored_out_of_order() {
+        use crate::bookkeeping::transcript_indices;
+        let late = sample_msg(false, Some("ada"), 1_000);
+        let early = sample_msg(false, Some("ada"), 500);
+        let messages = vec![late, early];
+        assert_eq!(transcript_indices(&messages), vec![1, 0]);
     }
 }

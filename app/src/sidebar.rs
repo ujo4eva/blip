@@ -5,12 +5,17 @@ use chrono::Local;
 use eframe::egui::{self, Color32, CornerRadius, Id, Stroke, Vec2};
 
 use crate::bookkeeping::{
-    chat_preview, last_activity_ts, visible_chat_indices, ChatEntry, ChatFilter,
+    chat_preview, filter_counts, last_activity_ts, visible_chat_indices, ChatEntry, ChatFilter,
 };
 use crate::icons::{icon_button, paint_icon, Icon};
+use crate::shortcuts::keyboard_nav_index;
 use crate::theme::{bold_text, Palette, ThemeMode};
 use crate::time_fmt::format_chat_timestamp;
 use crate::widgets;
+
+pub fn search_id() -> egui::Id {
+    Id::new("sidebar_search_input")
+}
 
 /// User action produced by interacting with the sidebar.
 pub enum SidebarAction {
@@ -32,14 +37,21 @@ pub fn show(
     palette: &Palette,
 ) -> Option<SidebarAction> {
     let mut action: Option<SidebarAction> = None;
-    let search_id = Id::new("sidebar_search_input");
+    let search_id = search_id();
 
-    // Keyboard shortcuts: Ctrl+K focuses search, Alt+Up/Down steps through visible chats.
+    // Keyboard shortcuts: Ctrl/Cmd+K focuses search, Alt+Up/Down steps through
+    // visible chats. Ctrl+K is consumed so a focused composer doesn't see it.
     let visible = visible_chat_indices(chats, search, *filter);
-    let (focus_search, nav_delta) = ctx.input(|i| {
+    let (focus_search, nav_delta) = ctx.input_mut(|i| {
         let ctrl_k = (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::K);
-        let alt_up = i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp);
-        let alt_down = i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown);
+        if ctrl_k {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::K);
+        }
+        // Consume Alt+Up/Down. A focused search field or composer would
+        // otherwise move its cursor on the same press.
+        let alt_up = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp);
+        let alt_down = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown);
         let delta = if alt_up {
             -1_isize
         } else if alt_down {
@@ -49,13 +61,15 @@ pub fn show(
         };
         (ctrl_k, delta)
     });
-    if nav_delta != 0 && !visible.is_empty() {
-        let current_pos = selected.and_then(|sel| visible.iter().position(|&idx| idx == sel));
-        let next_pos = match current_pos {
-            Some(pos) => (pos as isize + nav_delta).clamp(0, visible.len() as isize - 1) as usize,
-            None => 0,
-        };
-        action = Some(SidebarAction::SelectChat(visible[next_pos]));
+    if let Some(next_pos) = keyboard_nav_index(
+        selected.and_then(|sel| visible.iter().position(|&idx| idx == sel)),
+        visible.len(),
+        nav_delta,
+    ) {
+        let idx = visible[next_pos];
+        if selected != Some(idx) {
+            action = Some(SidebarAction::SelectChat(idx));
+        }
     }
 
     egui::SidePanel::left("sidebar")
@@ -135,9 +149,21 @@ pub fn show(
                         if focus_search {
                             edit.request_focus();
                         }
-                        if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            search.clear();
-                            edit.surrender_focus();
+                        // Keep Escape for ourselves. egui would otherwise drop
+                        // focus in the next pass before the window can decide
+                        // whether the lightbox, this field, or the drawer owns it.
+                        if edit.has_focus() {
+                            ui.memory_mut(|mem| {
+                                mem.set_focus_lock_filter(
+                                    search_id,
+                                    egui::EventFilter {
+                                        horizontal_arrows: true,
+                                        vertical_arrows: true,
+                                        tab: false,
+                                        escape: true,
+                                    },
+                                );
+                            });
                         }
                         if !search.is_empty()
                             && icon_button(
@@ -159,8 +185,9 @@ pub fn show(
             ui.add_space(8.0);
 
             // Filter chips row.
-            let unread_chats = chats.iter().filter(|c| c.unread_count > 0).count();
-            let group_chats = chats.iter().filter(|c| c.is_group).count();
+            let counts = filter_counts(chats, search);
+            let unread_chats = counts.unread;
+            let group_chats = counts.groups;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if widgets::filter_chip(ui, "All", None, *filter == ChatFilter::All, palette)

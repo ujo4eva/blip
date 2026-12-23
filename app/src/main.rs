@@ -11,11 +11,13 @@ use eframe::egui;
 
 mod attachment_view;
 mod bookkeeping;
+mod composer;
 mod conversation;
 mod group_info;
 mod icons;
 mod link_screen;
 mod reaction_view;
+mod shortcuts;
 mod sidebar;
 mod theme;
 mod time_fmt;
@@ -23,11 +25,14 @@ mod widgets;
 
 use attachment_view::Thumbnails;
 use bookkeeping::{
-    apply_reaction, push_message, set_attachment_path, set_status, unread_message_id, upsert_chat,
-    ChatEntry, ChatFilter,
+    apply_reaction, incoming_since_last_outgoing, next_message_id, push_message,
+    set_attachment_path, set_status, should_bump_unread, unread_message_id, upsert_chat, ChatEntry,
+    ChatFilter,
 };
+use composer::Composer;
 use conversation::{ConversationAction, LightboxImage};
-use sidebar::SidebarAction;
+use shortcuts::{escape_target, search_owns_escape, EscapeTarget};
+use sidebar::{search_id, SidebarAction};
 use theme::ThemeState;
 
 fn main() -> eframe::Result<()> {
@@ -57,21 +62,26 @@ enum Backend {
     Unlinked,
 }
 
+/// File dialog started from a specific thread. The answer is staged on that
+/// thread even if the user switches chats while the portal dialog is open.
+struct PendingPicker {
+    thread: Thread,
+    rx: mpsc::Receiver<Option<PathBuf>>,
+}
+
 struct BlipApp {
     backend: Backend,
     chats: Vec<ChatEntry>,
     selected: Option<usize>,
-    draft: String,
+    composer: Composer,
     status: String,
     /// Events received from the core thread since the last frame.
     inbox: Arc<Mutex<mpsc::Receiver<Event>>>,
     /// Newest inbound message per thread we have already acknowledged, so we
     /// send one read receipt per new message and not one per frame.
     last_read: HashMap<Thread, u64>,
-    /// A file picked with `+`, waiting for Send. The draft becomes its caption.
-    staged: Option<PathBuf>,
     /// The open file dialog's answer, if one is open (it runs off-thread).
-    picker: Option<mpsc::Receiver<Option<PathBuf>>>,
+    picker: Option<PendingPicker>,
     /// Downloads requested and not yet answered, so the button shows progress
     /// and cannot be clicked twice.
     downloading: HashSet<(Thread, u64, String)>,
@@ -102,35 +112,36 @@ impl BlipApp {
                 .into_iter()
                 .map(|chat| {
                     let messages = demo::sample_messages(&chat.thread);
+                    let unread_count = incoming_since_last_outgoing(&messages);
                     ChatEntry {
                         thread: chat.thread,
                         title: chat.title,
                         is_group: chat.is_group,
                         group: chat.group,
                         messages,
-                        unread_count: 0,
+                        unread_count,
                     }
                 })
                 .collect();
-            // Seed a realistic unread badge on the demo group so the sidebar
-            // chip & pill are visible immediately in --demo.
-            if let Some(group) = chats.iter_mut().find(|c| c.is_group) {
-                group.unread_count = 2;
-            }
             let default_selected = chats
                 .iter()
                 .position(|c| matches!(c.thread, Thread::Contact(_)))
                 .or(Some(0));
+            // The chat we open is on screen, so its badge is already read.
+            if let Some(idx) = default_selected {
+                if let Some(chat) = chats.get_mut(idx) {
+                    chat.unread_count = 0;
+                }
+            }
             let (_tx, rx) = mpsc::channel();
             return Self {
                 backend: Backend::Demo,
                 chats,
                 selected: default_selected,
-                draft: String::new(),
+                composer: Composer::default(),
                 status: "demo mode".into(),
                 inbox: Arc::new(Mutex::new(rx)),
                 last_read: HashMap::new(),
-                staged: None,
                 picker: None,
                 downloading: HashSet::new(),
                 thumbnails: Thumbnails::default(),
@@ -150,11 +161,10 @@ impl BlipApp {
             backend: Backend::Unlinked,
             chats: Vec::new(),
             selected: None,
-            draft: String::new(),
+            composer: Composer::default(),
             status: "not linked".into(),
             inbox: inbox.clone(),
             last_read: HashMap::new(),
-            staged: None,
             picker: None,
             downloading: HashSet::new(),
             thumbnails: Thumbnails::default(),
@@ -228,8 +238,15 @@ impl BlipApp {
                 // A new message in the open chat is read by definition; live
                 // inbound messages for other chats increment their unread badge.
                 if self.selected_thread() == Some(&thread) {
+                    self.chats[idx].unread_count = 0;
                     self.mark_read(&thread);
-                } else if inserted && !outgoing && self.synced {
+                } else if should_bump_unread(
+                    self.selected_thread(),
+                    &thread,
+                    inserted,
+                    outgoing,
+                    self.synced,
+                ) {
                     self.chats[idx].unread_count += 1;
                 }
             }
@@ -295,19 +312,17 @@ impl BlipApp {
     }
 
     fn send_draft(&mut self) {
-        let body = self.draft.trim().to_string();
-        let staged = self.staged.take();
-        if body.is_empty() && staged.is_none() {
+        let Some(thread) = self.selected_thread().cloned() else {
             return;
-        }
-        let Some(idx) = self.selected else { return };
-        let Some(thread) = self.chats.get(idx).map(|e| e.thread.clone()) else {
+        };
+        let Some(outgoing) = self.composer.take(&thread) else {
             return;
         };
 
-        match &self.backend {
+        let sent = match &self.backend {
             Backend::Demo => {
-                let attachments = staged
+                let attachments = outgoing
+                    .staged
                     .iter()
                     .map(|path| Attachment {
                         content_type: content_type_for(path).to_string(),
@@ -324,43 +339,60 @@ impl BlipApp {
                     })
                     .collect();
                 let now = blip_core::now_millis();
-                let message = Message {
-                    thread: thread.clone(),
-                    id: now,
-                    sender_aci: None,
-                    sender_name: None,
-                    body,
-                    outgoing: true,
-                    status: Some(MessageStatus::Sent),
-                    sent_at: now,
-                    attachments,
-                    reactions: Vec::new(),
-                };
-                if let Some(entry) = self.chats.get_mut(idx) {
-                    entry.messages.push(message);
-                }
+                let id = next_message_id(
+                    self.chats
+                        .iter()
+                        .find(|entry| entry.thread == thread)
+                        .map(|entry| entry.messages.as_slice())
+                        .unwrap_or(&[]),
+                    now,
+                );
+                push_message(
+                    &mut self.chats,
+                    Message {
+                        thread: thread.clone(),
+                        id,
+                        sender_aci: None,
+                        sender_name: None,
+                        body: outgoing.body.clone(),
+                        outgoing: true,
+                        status: Some(MessageStatus::Sent),
+                        sent_at: now,
+                        attachments,
+                        reactions: Vec::new(),
+                    },
+                );
+                true
             }
-            Backend::Live { commands } => match staged {
+            Backend::Live { commands } => match &outgoing.staged {
                 Some(path) => {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     self.status = format!("sending {name}…");
-                    let caption = (!body.is_empty()).then_some(body);
-                    let _ = commands.send(Command::SendAttachment {
-                        thread,
-                        path,
-                        caption,
-                    });
+                    let caption = (!outgoing.body.is_empty()).then(|| outgoing.body.clone());
+                    commands
+                        .send(Command::SendAttachment {
+                            thread: thread.clone(),
+                            path: path.clone(),
+                            caption,
+                        })
+                        .is_ok()
                 }
-                None => {
-                    let _ = commands.send(Command::SendText { thread, body });
-                }
+                None => commands
+                    .send(Command::SendText {
+                        thread: thread.clone(),
+                        body: outgoing.body.clone(),
+                    })
+                    .is_ok(),
             },
-            Backend::Unlinked => {}
+            Backend::Unlinked => false,
+        };
+        if !sent {
+            self.status = "error: not connected".into();
+            self.composer.restore(&thread, outgoing);
         }
-        self.draft.clear();
     }
 
     /// Open the native file dialog on a worker thread: `rfd`'s portal
@@ -369,6 +401,9 @@ impl BlipApp {
         if self.picker.is_some() {
             return;
         }
+        let Some(thread) = self.selected_thread().cloned() else {
+            return;
+        };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
@@ -381,20 +416,25 @@ impl BlipApp {
                 ctx.request_repaint();
             });
         match spawned {
-            Ok(_) => self.picker = Some(rx),
+            Ok(_) => self.picker = Some(PendingPicker { thread, rx }),
             Err(e) => self.status = format!("error: file dialog: {e}"),
         }
     }
 
-    /// Collect the file dialog's answer, if it has one, and stage it.
+    /// Collect the file dialog's answer, if it has one, and stage it on the
+    /// thread the dialog was opened from.
     fn pump_picker(&mut self) {
-        let Some(rx) = &self.picker else { return };
-        let picked = match rx.try_recv() {
+        let Some(pending) = self.picker.take() else {
+            return;
+        };
+        let picked = match pending.rx.try_recv() {
             Ok(picked) => picked,
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.picker = Some(pending);
+                return;
+            }
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
-        self.picker = None;
         let Some(path) = picked else { return };
         match std::fs::metadata(&path) {
             Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
@@ -403,8 +443,45 @@ impl BlipApp {
                     path.display()
                 );
             }
-            Ok(_) => self.staged = Some(path),
+            Ok(_) => self.composer.stage(&pending.thread, path),
             Err(e) => self.status = format!("error: {}: {e}", path.display()),
+        }
+    }
+
+    /// Escape closes only the topmost layer: lightbox, then a focused search
+    /// field, then the group drawer.
+    fn handle_escape(&mut self, ctx: &egui::Context) {
+        // egui drops focus on Escape before `update`, so also treat "had the
+        // search field last frame and nothing has it now" as search still owning
+        // the key. Otherwise Escape clears focus and falls through to the drawer.
+        let (focused_is_search, focus_is_empty, search_had_focus) = ctx.memory(|m| {
+            let focused = m.focused();
+            (
+                focused == Some(search_id()),
+                focused.is_none(),
+                m.had_focus_last_frame(search_id()),
+            )
+        });
+        let search_focused =
+            search_owns_escape(focused_is_search, focus_is_empty, search_had_focus);
+        let Some(target) = escape_target(
+            self.lightbox.is_some(),
+            search_focused,
+            self.show_group_info,
+        ) else {
+            return;
+        };
+        let pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if !pressed {
+            return;
+        }
+        match target {
+            EscapeTarget::Lightbox => self.lightbox = None,
+            EscapeTarget::Search => {
+                self.search.clear();
+                ctx.memory_mut(|m| m.surrender_focus(search_id()));
+            }
+            EscapeTarget::GroupDrawer => self.show_group_info = false,
         }
     }
 
@@ -414,7 +491,11 @@ impl BlipApp {
                 self.show_group_info = !self.show_group_info;
             }
             ConversationAction::OpenPicker => self.open_picker(ctx),
-            ConversationAction::UnstageAttachment => self.staged = None,
+            ConversationAction::UnstageAttachment => {
+                if let Some(thread) = self.selected_thread().cloned() {
+                    self.composer.unstage(&thread);
+                }
+            }
             ConversationAction::SendDraft => self.send_draft(),
             ConversationAction::Download {
                 thread,
@@ -521,6 +602,7 @@ impl eframe::App for BlipApp {
         self.pump_events();
         self.pump_picker();
         self.thumbnails.pump(ctx);
+        self.handle_escape(ctx);
 
         let palette = self.theme.palette;
         match self.backend {
@@ -568,14 +650,14 @@ impl eframe::App for BlipApp {
 
                 // Central conversation pane.
                 let mut conv_actions = Vec::new();
+                let block_submit = self.lightbox.is_some();
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(palette.chat))
                     .show(ctx, |ui| {
                         let Self {
                             chats,
                             selected,
-                            draft,
-                            staged,
+                            composer,
                             picker,
                             thumbnails,
                             downloading,
@@ -586,6 +668,9 @@ impl eframe::App for BlipApp {
                         } = self;
                         let can_download = matches!(backend, Backend::Live { .. });
                         if let Some(chat) = selected.and_then(|idx| chats.get(idx)) {
+                            let thread = chat.thread.clone();
+                            let staged = composer.staged(&thread).map(|path| path.to_path_buf());
+                            let draft = composer.draft_mut(&thread);
                             conv_actions = conversation::show(
                                 ui,
                                 chat,
@@ -597,6 +682,7 @@ impl eframe::App for BlipApp {
                                 can_download,
                                 reacting_to.as_ref(),
                                 *show_group_info,
+                                block_submit,
                                 &palette,
                             );
                         } else {

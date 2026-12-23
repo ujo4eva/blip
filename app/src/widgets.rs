@@ -5,6 +5,11 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Rect
 use crate::icons::{paint_icon, Icon};
 use crate::theme::{bold_text, mix, Palette, FONT_BOLD};
 
+/// `1 member` / `2 members`. Zero uses the plural, the way English does.
+pub fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
 /// Extract 1–2 uppercase initials from a contact or group display name.
 pub fn initials(name: &str) -> String {
     let mut parts = name
@@ -198,6 +203,18 @@ mod tests {
         assert_eq!(initials("  "), "?");
         assert_eq!(initials(""), "?");
         assert_eq!(initials("étoile"), "É");
+        assert_eq!(initials("  Ada   Lovelace  "), "AL");
+        assert_eq!(initials("(Ada)"), "A");
+    }
+
+    #[test]
+    fn count_label_uses_singular_only_for_one() {
+        assert_eq!(count_label(0, "member", "members"), "0 members");
+        assert_eq!(count_label(1, "member", "members"), "1 member");
+        assert_eq!(
+            count_label(2, "pending invite", "pending invites"),
+            "2 pending invites"
+        );
     }
 
     #[test]
