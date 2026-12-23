@@ -102,7 +102,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
         Thread::NoteToSelf => vec![
             Message {
                 thread: thread.clone(),
-                id: 1,
+                id: 1_000,
                 status: Some(MessageStatus::Read),
                 sender_aci: None,
                 sender_name: None,
@@ -114,7 +114,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             },
             Message {
                 thread: thread.clone(),
-                id: 2,
+                id: 1_060,
                 status: Some(MessageStatus::Delivered),
                 sender_aci: None,
                 sender_name: None,
@@ -126,7 +126,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             },
             Message {
                 thread: thread.clone(),
-                id: 3,
+                id: 1_120,
                 status: Some(MessageStatus::Sent),
                 sender_aci: None,
                 sender_name: None,
@@ -140,9 +140,9 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
         Thread::Contact(_) => vec![
             Message {
                 thread: thread.clone(),
-                id: 10,
+                id: 1_000,
                 status: None,
-                sender_aci: Some("ada".into()),
+                sender_aci: Some("ada-lovelace".into()),
                 sender_name: Some("Ada".into()),
                 body: "The engine weaves algebraic patterns.".into(),
                 outgoing: false,
@@ -152,7 +152,7 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             },
             Message {
                 thread: thread.clone(),
-                id: 11,
+                id: 1_060,
                 status: Some(MessageStatus::Delivered),
                 sender_aci: None,
                 sender_name: None,
@@ -164,9 +164,9 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             },
             Message {
                 thread: thread.clone(),
-                id: 12,
+                id: 1_120,
                 status: None,
-                sender_aci: Some("ada".into()),
+                sender_aci: Some("ada-lovelace".into()),
                 sender_name: Some("Ada".into()),
                 body: "The view from the workshop tonight.".into(),
                 outgoing: false,
@@ -180,12 +180,14 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
                 }],
             },
         ],
+        // Our reply sits before the two latest inbound messages, so a derived
+        // unread count of 2 matches the badge `--demo` shows on this row.
         Thread::Group(_) => vec![
             Message {
                 thread: thread.clone(),
-                id: 20,
+                id: 2_000,
                 status: None,
-                sender_aci: Some("charles".into()),
+                sender_aci: Some("charles-babbage".into()),
                 sender_name: Some("Charles".into()),
                 body: "Meeting at 6 to discuss the punch cards?".into(),
                 outgoing: false,
@@ -208,13 +210,25 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             },
             Message {
                 thread: thread.clone(),
-                id: 23,
+                id: 2_030,
+                status: Some(MessageStatus::Delivered),
+                sender_aci: None,
+                sender_name: None,
+                body: "I'll bring the diagrams.".into(),
+                outgoing: true,
+                sent_at: 2_030,
+                attachments: Vec::new(),
+                reactions: Vec::new(),
+            },
+            Message {
+                thread: thread.clone(),
+                id: 2_060,
                 status: None,
                 sender_aci: Some("ada-lovelace".into()),
                 sender_name: Some("Ada Lovelace".into()),
                 body: "Count me in — bringing the Bernoulli tables.".into(),
                 outgoing: false,
-                sent_at: 2_015,
+                sent_at: 2_060,
                 attachments: Vec::new(),
                 reactions: vec![Reaction {
                     emoji: "😂".into(),
@@ -225,28 +239,55 @@ pub fn sample_messages(thread: &Thread) -> Vec<Message> {
             },
             Message {
                 thread: thread.clone(),
-                id: 22,
+                id: 2_090,
                 status: None,
-                sender_aci: Some("charles".into()),
+                sender_aci: Some("charles-babbage".into()),
                 sender_name: Some("Charles".into()),
                 body: String::new(),
                 outgoing: false,
-                sent_at: 2_030,
+                sent_at: 2_090,
                 attachments: vec![sample_document()],
                 reactions: Vec::new(),
             },
-            Message {
-                thread: thread.clone(),
-                id: 21,
-                status: Some(MessageStatus::Delivered),
-                sender_aci: None,
-                sender_name: None,
-                body: "I'll bring the diagrams.".into(),
-                outgoing: true,
-                sent_at: 2_060,
-                attachments: Vec::new(),
-                reactions: Vec::new(),
-            },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_messages_match_roster_acis_and_increase_in_time() {
+        for chat in sample_chats() {
+            let messages = sample_messages(&chat.thread);
+            let mut previous = 0_u64;
+            for message in &messages {
+                assert_eq!(message.id, message.sent_at);
+                assert!(message.sent_at >= previous);
+                previous = message.sent_at;
+                assert_eq!(message.thread, chat.thread);
+            }
+            if let Some(info) = &chat.group {
+                let acis: Vec<&str> = info.members.iter().map(|m| m.aci.as_str()).collect();
+                for message in &messages {
+                    if let Some(aci) = &message.sender_aci {
+                        assert!(acis.contains(&aci.as_str()), "sender {aci} not in roster");
+                    }
+                    for reaction in &message.reactions {
+                        assert!(
+                            acis.contains(&reaction.reactor_aci.as_str()),
+                            "reactor {} not in roster",
+                            reaction.reactor_aci
+                        );
+                    }
+                }
+            }
+            if let Thread::Contact(aci) = &chat.thread {
+                for message in messages.iter().filter(|m| !m.outgoing) {
+                    assert_eq!(message.sender_aci.as_deref(), Some(aci.as_str()));
+                }
+            }
+        }
     }
 }

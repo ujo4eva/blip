@@ -14,6 +14,8 @@ use std::sync::mpsc;
 use blip_core::model::Attachment;
 use eframe::egui;
 
+use crate::icons::mime_essence;
+
 /// Longest edge, in pixels, of a decoded thumbnail. Bounds texture memory
 /// regardless of the photo's real size; the bubble draws smaller still.
 pub const THUMBNAIL_EDGE: u32 = 512;
@@ -44,7 +46,7 @@ pub fn format_size(bytes: u64) -> String {
 /// image that fails to decode) is drawn as a file tile.
 pub fn is_image(content_type: &str) -> bool {
     matches!(
-        content_type.to_ascii_lowercase().as_str(),
+        mime_essence(content_type).to_ascii_lowercase().as_str(),
         "image/jpeg" | "image/jpg" | "image/png" | "image/gif" | "image/webp" | "image/bmp"
     )
 }
@@ -69,8 +71,7 @@ pub fn attachment_subtitle(attachment: &Attachment) -> String {
         .and_then(|n| n.rsplit_once('.').map(|(_, ext)| ext.to_ascii_uppercase()))
         .filter(|ext| !ext.is_empty() && ext.len() <= 6)
         .unwrap_or_else(|| {
-            attachment
-                .content_type
+            mime_essence(&attachment.content_type)
                 .split('/')
                 .nth(1)
                 .filter(|s| !s.is_empty())
@@ -237,6 +238,11 @@ mod tests {
         assert!(!is_image("image/heic"), "no decoder: shown as a tile");
         assert!(!is_image("application/pdf"));
         assert!(!is_image(""));
+        assert!(is_image("image/png; charset=binary"));
+        assert_eq!(
+            attachment_subtitle(&attachment(None, "image/png; charset=binary", Some(2048))),
+            "PNG · 2.0 KB"
+        );
     }
 
     #[test]

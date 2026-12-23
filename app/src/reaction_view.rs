@@ -30,9 +30,22 @@ pub fn display_emoji(emoji: &str) -> String {
         .collect()
 }
 
+/// Emoji to send when the user toggles a pill. Quick-reaction glyphs win over
+/// a variation-selector-less twin (`❤` → `❤️`) so the wire string matches the
+/// one Signal's own clients use.
+fn wire_emoji(emoji: &str) -> String {
+    let display = display_emoji(emoji);
+    QUICK_REACTIONS
+        .iter()
+        .copied()
+        .find(|candidate| display_emoji(candidate) == display)
+        .map(str::to_string)
+        .unwrap_or_else(|| emoji.to_string())
+}
+
 /// Group per-reactor [`Reaction`]s into display pills in order of first
 /// appearance. Emojis that differ only by a variation selector (e.g. `❤️` vs
-/// `❤`) merge into one pill.
+/// `❤`) merge into one pill, and the stored emoji is the canonical wire form.
 pub fn group_reactions(reactions: &[Reaction]) -> Vec<ReactionPill> {
     let mut keys: Vec<String> = Vec::new();
     let mut pills: Vec<(String, usize, bool, Vec<String>)> = Vec::new();
@@ -44,19 +57,27 @@ pub fn group_reactions(reactions: &[Reaction]) -> Vec<ReactionPill> {
         } else {
             reaction
                 .reactor_name
-                .clone()
+                .as_deref()
+                .map(str::trim)
                 .filter(|name| !name.is_empty())
+                .map(str::to_string)
                 .unwrap_or_else(|| reaction.reactor_aci.chars().take(8).collect())
         };
 
         if let Some(pos) = keys.iter().position(|k| k == &key) {
             let entry = &mut pills[pos];
+            entry.0 = wire_emoji(&entry.0);
             entry.1 += 1;
             entry.2 |= reaction.outgoing;
             entry.3.push(reactor);
         } else {
             keys.push(key);
-            pills.push((reaction.emoji.clone(), 1, reaction.outgoing, vec![reactor]));
+            pills.push((
+                wire_emoji(&reaction.emoji),
+                1,
+                reaction.outgoing,
+                vec![reactor],
+            ));
         }
     }
 
@@ -148,5 +169,23 @@ mod tests {
             tooltip: "Ada, Bob, You".into(),
         };
         assert_eq!(pill_label(&multi), "👍 3");
+    }
+
+    #[test]
+    fn a_text_presentation_heart_toggles_the_canonical_quick_reaction() {
+        let pills = group_reactions(&[
+            reaction("❤", "ada", Some("Ada"), false),
+            reaction("❤️", "self", None, true),
+        ]);
+        assert_eq!(pills.len(), 1);
+        assert_eq!(pills[0].emoji, "❤️");
+        assert!(pills[0].reacted_by_us);
+        assert_eq!(pills[0].count, 2);
+    }
+
+    #[test]
+    fn blank_reactor_names_fall_back_to_a_short_aci() {
+        let pills = group_reactions(&[reaction("👍", "charles-babbage", Some("   "), false)]);
+        assert_eq!(pills[0].tooltip, "charles-");
     }
 }

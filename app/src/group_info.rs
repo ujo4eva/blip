@@ -3,12 +3,14 @@
 use blip_core::model::GroupInfo;
 use eframe::egui::{self, CornerRadius, Stroke, Vec2};
 
+use crate::bookkeeping::participant_label;
 use crate::icons::{icon_button, Icon};
 use crate::theme::{bold_text, mix, Palette};
-use crate::widgets;
+use crate::widgets::{self, count_label};
 
 /// Draw the right-side group inspector drawer. Returns `true` when the user
-/// requests closing it (close button or `Esc`).
+/// presses the close button. Escape is handled by the window so it cannot
+/// also dismiss a lightbox or clear search on the same keypress.
 pub fn show(
     ctx: &egui::Context,
     thread_key: &str,
@@ -16,7 +18,7 @@ pub fn show(
     group: &GroupInfo,
     palette: &Palette,
 ) -> bool {
-    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut close = false;
 
     egui::SidePanel::right("group_info_drawer")
         .resizable(false)
@@ -55,12 +57,13 @@ pub fn show(
                 ui.add_space(10.0);
                 ui.label(bold_text(title, 17.0, palette.text));
                 ui.add_space(2.0);
-                let count = group.members.len();
-                let noun = if count == 1 { "member" } else { "members" };
                 ui.label(
-                    egui::RichText::new(format!("Group · {count} {noun}"))
-                        .size(12.5)
-                        .color(palette.secondary),
+                    egui::RichText::new(format!(
+                        "Group · {}",
+                        count_label(group.members.len(), "member", "members")
+                    ))
+                    .size(12.5)
+                    .color(palette.secondary),
                 );
             });
 
@@ -97,24 +100,15 @@ pub fn show(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     for member in &group.members {
+                        let label = participant_label(&member.name, &member.aci);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            widgets::avatar(
-                                ui,
-                                &member.aci,
-                                &member.name,
-                                false,
-                                false,
-                                32.0,
-                                palette,
-                            );
+                            widgets::avatar(ui, &member.aci, &label, false, false, 32.0, palette);
                             let name_color = palette.text;
                             let name_widget = if member.is_self {
-                                bold_text(&member.name, 13.5, name_color)
+                                bold_text(&label, 13.5, name_color)
                             } else {
-                                egui::RichText::new(&member.name)
-                                    .size(13.5)
-                                    .color(name_color)
+                                egui::RichText::new(&label).size(13.5).color(name_color)
                             };
                             ui.add(egui::Label::new(name_widget).truncate());
 
@@ -142,15 +136,14 @@ pub fn show(
 
                     if group.pending_count > 0 {
                         ui.add_space(10.0);
-                        let noun = if group.pending_count == 1 {
-                            "pending invite"
-                        } else {
-                            "pending invites"
-                        };
                         ui.label(
-                            egui::RichText::new(format!("{} {noun}", group.pending_count))
-                                .size(12.0)
-                                .color(palette.dim),
+                            egui::RichText::new(count_label(
+                                group.pending_count,
+                                "pending invite",
+                                "pending invites",
+                            ))
+                            .size(12.0)
+                            .color(palette.dim),
                         );
                     }
                     ui.add_space(Vec2::splat(8.0).y);

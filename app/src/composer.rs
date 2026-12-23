@@ -1,0 +1,169 @@
+//! Per-conversation composer state: draft text and one staged attachment.
+//!
+//! The draft is keyed by [`Thread`] so switching chats cannot send one
+//! conversation's text or file into another. Pure, so the rules are tested
+//! without an egui frame.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use blip_core::Thread;
+
+/// Text and optional file taken from the composer when the user hits Send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingDraft {
+    /// Trimmed caption or message body. Empty when the send is attachment-only.
+    pub body: String,
+    pub staged: Option<PathBuf>,
+}
+
+/// Drafts and staged files, one of each per thread.
+#[derive(Debug, Default)]
+pub struct Composer {
+    drafts: HashMap<Thread, String>,
+    staged: HashMap<Thread, PathBuf>,
+}
+
+impl Composer {
+    /// Mutable draft for `thread`, created empty on first use.
+    pub fn draft_mut(&mut self, thread: &Thread) -> &mut String {
+        self.drafts.entry(thread.clone()).or_default()
+    }
+
+    pub fn staged(&self, thread: &Thread) -> Option<&Path> {
+        self.staged.get(thread).map(PathBuf::as_path)
+    }
+
+    /// Stage `path`, replacing any file already waiting on this thread.
+    pub fn stage(&mut self, thread: &Thread, path: PathBuf) {
+        self.staged.insert(thread.clone(), path);
+    }
+
+    pub fn unstage(&mut self, thread: &Thread) {
+        self.staged.remove(thread);
+    }
+
+    /// Take a sendable draft. `None` when there is nothing but whitespace and
+    /// no file; a whitespace-only draft is cleared so the pill doesn't stick.
+    ///
+    /// The composer is emptied only when a draft is actually returned. Call
+    /// [`Self::restore`] if the send cannot be handed to the backend.
+    pub fn take(&mut self, thread: &Thread) -> Option<OutgoingDraft> {
+        let body = self
+            .drafts
+            .get(thread)
+            .map(|draft| draft.trim().to_string())
+            .unwrap_or_default();
+        let staged = self.staged.get(thread).cloned();
+        if body.is_empty() && staged.is_none() {
+            if let Some(draft) = self.drafts.get_mut(thread) {
+                draft.clear();
+            }
+            return None;
+        }
+        if let Some(draft) = self.drafts.get_mut(thread) {
+            draft.clear();
+        }
+        self.staged.remove(thread);
+        Some(OutgoingDraft { body, staged })
+    }
+
+    /// Put a draft back after the backend rejects it.
+    pub fn restore(&mut self, thread: &Thread, outgoing: OutgoingDraft) {
+        self.drafts.insert(thread.clone(), outgoing.body);
+        if let Some(path) = outgoing.staged {
+            self.staged.insert(thread.clone(), path);
+        }
+    }
+}
+
+/// Whether unmodified Enter should send. Shift+Enter is a newline, and Enter
+/// on an empty composer must not be swallowed (egui treats extra Shift as a
+/// match for `Modifiers::NONE`).
+pub fn enter_sends(shift_held: bool, has_body: bool, has_staged: bool) -> bool {
+    !shift_held && (has_body || has_staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contact(id: &str) -> Thread {
+        Thread::Contact(id.into())
+    }
+
+    #[test]
+    fn drafts_and_staged_files_stay_on_their_thread() {
+        let mut composer = Composer::default();
+        let ada = contact("ada");
+        let charles = contact("charles");
+
+        composer.draft_mut(&ada).push_str("hello ada");
+        composer.draft_mut(&charles).push_str("hello charles");
+        composer.stage(&ada, PathBuf::from("/tmp/ada.png"));
+
+        assert_eq!(composer.draft_mut(&ada), "hello ada");
+        assert_eq!(composer.draft_mut(&charles), "hello charles");
+        assert_eq!(composer.staged(&ada), Some(Path::new("/tmp/ada.png")));
+        assert_eq!(composer.staged(&charles), None);
+
+        composer.stage(&ada, PathBuf::from("/tmp/replacement.png"));
+        assert_eq!(
+            composer.staged(&ada),
+            Some(Path::new("/tmp/replacement.png"))
+        );
+        composer.unstage(&ada);
+        assert_eq!(composer.staged(&ada), None);
+        assert_eq!(composer.draft_mut(&charles), "hello charles");
+    }
+
+    #[test]
+    fn take_trims_clears_and_restores_only_that_thread() {
+        let mut composer = Composer::default();
+        let ada = contact("ada");
+        let charles = contact("charles");
+        composer.draft_mut(&ada).push_str("  hello \n");
+        composer.stage(&ada, PathBuf::from("/tmp/a.png"));
+        composer.draft_mut(&charles).push_str("stay");
+
+        let taken = composer.take(&ada).expect("sendable");
+        assert_eq!(taken.body, "hello");
+        assert_eq!(taken.staged.as_deref(), Some(Path::new("/tmp/a.png")));
+        assert_eq!(composer.draft_mut(&ada), "");
+        assert_eq!(composer.staged(&ada), None);
+        assert_eq!(composer.draft_mut(&charles), "stay");
+
+        composer.restore(&ada, taken);
+        assert_eq!(composer.draft_mut(&ada), "hello");
+        assert_eq!(composer.staged(&ada), Some(Path::new("/tmp/a.png")));
+        assert_eq!(composer.draft_mut(&charles), "stay");
+    }
+
+    #[test]
+    fn whitespace_only_draft_is_cleared_and_not_sent() {
+        let mut composer = Composer::default();
+        let ada = contact("ada");
+        composer.draft_mut(&ada).push_str(" \n\t ");
+        assert_eq!(composer.take(&ada), None);
+        assert_eq!(composer.draft_mut(&ada), "");
+    }
+
+    #[test]
+    fn attachment_only_send_keeps_an_empty_caption() {
+        let mut composer = Composer::default();
+        let ada = contact("ada");
+        composer.draft_mut(&ada).push_str("   ");
+        composer.stage(&ada, PathBuf::from("/tmp/notes.pdf"));
+        let taken = composer.take(&ada).expect("file alone is sendable");
+        assert_eq!(taken.body, "");
+        assert_eq!(taken.staged.as_deref(), Some(Path::new("/tmp/notes.pdf")));
+    }
+
+    #[test]
+    fn enter_sends_only_for_a_ready_unshifted_composer() {
+        assert!(enter_sends(false, true, false));
+        assert!(enter_sends(false, false, true));
+        assert!(!enter_sends(true, true, true), "shift+enter is a newline");
+        assert!(!enter_sends(false, false, false));
+    }
+}

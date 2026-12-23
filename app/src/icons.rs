@@ -260,9 +260,23 @@ pub fn icon_button(
     }
 }
 
+/// MIME type without parameters (`image/png; charset=binary` → `image/png`).
+pub fn mime_essence(content_type: &str) -> &str {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+}
+
 /// Choose the crisp vector icon for a MIME type.
 pub fn mime_icon(content_type: &str) -> Icon {
-    match content_type.split('/').next().unwrap_or_default() {
+    let top = mime_essence(content_type)
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    match top.to_ascii_lowercase().as_str() {
         "image" => Icon::Image,
         "video" => Icon::Video,
         "audio" => Icon::Audio,
@@ -281,5 +295,7 @@ mod tests {
         assert_eq!(mime_icon("audio/ogg"), Icon::Audio);
         assert_eq!(mime_icon("application/pdf"), Icon::File);
         assert_eq!(mime_icon(""), Icon::File);
+        assert_eq!(mime_icon("Image/PNG; charset=binary"), Icon::Image);
+        assert_eq!(mime_essence(" image/jpeg ; charset=binary "), "image/jpeg");
     }
 }

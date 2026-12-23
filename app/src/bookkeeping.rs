@@ -29,23 +29,62 @@ pub struct ChatEntry {
     pub unread_count: usize,
 }
 
+/// A title produced from [`Thread`]'s `Display` (or a blank string) is not a
+/// name anyone chose. Never let one overwrite a real title or sender label.
+fn is_placeholder_title(title: &str) -> bool {
+    let title = title.trim();
+    title.is_empty() || title.starts_with("contact:") || title.starts_with("group:")
+}
+
+fn fallback_title(thread: &Thread) -> String {
+    match thread {
+        Thread::NoteToSelf => "Note to Self".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Readable label for a participant. Blank names fall back to a short ACI so
+/// a group bubble or drawer row is never empty.
+pub fn participant_label(name: &str, aci: &str) -> String {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let short: String = aci.chars().take(8).collect();
+    if short.is_empty() {
+        "?".to_string()
+    } else {
+        short
+    }
+}
+
 /// Add a chat if it isn't in the list yet, or refresh its title and group
 /// metadata in place without reordering or dropping its messages.
 ///
 /// When refreshed group members or contact titles resolve a participant's
 /// name (e.g. after background Signal profile hydration), existing inbound
 /// messages and reaction tooltips in that thread are updated in place too.
+/// An empty or placeholder title never clobbers a name we already have.
 pub fn upsert_chat(chats: &mut Vec<ChatEntry>, chat: Chat) {
     if let Some(entry) = chats.iter_mut().find(|entry| entry.thread == chat.thread) {
-        entry.title = chat.title;
+        if !is_placeholder_title(&chat.title) {
+            entry.title = chat.title;
+        } else if is_placeholder_title(&entry.title) {
+            entry.title = fallback_title(&entry.thread);
+        }
         entry.is_group = chat.is_group;
         entry.group = chat.group;
         refresh_participant_names(entry);
         return;
     }
+    let title = if is_placeholder_title(&chat.title) {
+        fallback_title(&chat.thread)
+    } else {
+        chat.title
+    };
     chats.push(ChatEntry {
         thread: chat.thread,
-        title: chat.title,
+        title,
         is_group: chat.is_group,
         group: chat.group,
         messages: Vec::new(),
@@ -55,13 +94,23 @@ pub fn upsert_chat(chats: &mut Vec<ChatEntry>, chat: Chat) {
 
 /// Backfill `sender_name` and `reactor_name` on already-loaded messages once
 /// `Event::Chats` resolves human names for participants.
+fn usable_name(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 fn refresh_participant_names(entry: &mut ChatEntry) {
     if let Some(group) = &entry.group {
         for message in &mut entry.messages {
             if !message.outgoing {
                 if let Some(aci) = message.sender_aci.as_deref() {
                     if let Some(member) = group.members.iter().find(|m| m.aci == aci) {
-                        message.sender_name = Some(member.name.clone());
+                        if let Some(name) = usable_name(&member.name) {
+                            message.sender_name = Some(name);
+                        }
                     }
                 }
             }
@@ -70,12 +119,17 @@ fn refresh_participant_names(entry: &mut ChatEntry) {
                     if let Some(member) =
                         group.members.iter().find(|m| m.aci == reaction.reactor_aci)
                     {
-                        reaction.reactor_name = Some(member.name.clone());
+                        if let Some(name) = usable_name(&member.name) {
+                            reaction.reactor_name = Some(name);
+                        }
                     }
                 }
             }
         }
     } else if let Thread::Contact(contact_aci) = &entry.thread {
+        if is_placeholder_title(&entry.title) {
+            return;
+        }
         let title = entry.title.clone();
         for message in &mut entry.messages {
             if !message.outgoing && message.sender_aci.as_deref() == Some(contact_aci.as_str()) {
@@ -104,12 +158,13 @@ pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) -> (usize, boo
             // A message can arrive before the chat list does; give the row a
             // usable title even then.
             let title = match &message.thread {
-                Thread::NoteToSelf => "Note to Self".to_string(),
-                Thread::Group(_) => message.thread.to_string(),
-                Thread::Contact(_) => match &message.sender_name {
-                    Some(name) => name.clone(),
-                    None => message.thread.to_string(),
-                },
+                Thread::NoteToSelf => fallback_title(&message.thread),
+                Thread::Group(_) => fallback_title(&message.thread),
+                Thread::Contact(_) => message
+                    .sender_name
+                    .as_deref()
+                    .and_then(usable_name)
+                    .unwrap_or_else(|| fallback_title(&message.thread)),
             };
             chats.push(ChatEntry {
                 thread: message.thread.clone(),
@@ -135,20 +190,139 @@ pub fn push_message(chats: &mut Vec<ChatEntry>, message: Message) -> (usize, boo
     }
 }
 
+/// Sort key for a message. A real `sent_at` wins over `id`: demo fixtures and
+/// a late-arriving message can disagree, and the sidebar must follow the time
+/// the bubble shows. `id` is the fallback when `sent_at` was never set.
+pub fn activity_ts(message: &Message) -> u64 {
+    if message.sent_at != 0 {
+        message.sent_at
+    } else {
+        message.id
+    }
+}
+
 /// Newest message timestamp in a chat (`0` when empty), used for sorting.
 pub fn last_activity_ts(entry: &ChatEntry) -> u64 {
+    entry.messages.iter().map(activity_ts).max().unwrap_or(0)
+}
+
+/// The message the sidebar should preview: latest by [`activity_ts`], then id.
+pub fn latest_message(entry: &ChatEntry) -> Option<&Message> {
     entry
         .messages
         .iter()
-        .map(|m| m.sent_at.max(m.id))
-        .max()
-        .unwrap_or(0)
+        .max_by_key(|message| (activity_ts(message), message.id))
+}
+
+/// Indices of `messages` in transcript order (sent time, then id, then the
+/// original position so equal timestamps stay stable).
+pub fn transcript_indices(messages: &[Message]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..messages.len()).collect();
+    indices.sort_by(|&a, &b| {
+        activity_ts(&messages[a])
+            .cmp(&activity_ts(&messages[b]))
+            .then(messages[a].id.cmp(&messages[b].id))
+            .then(a.cmp(&b))
+    });
+    indices
+}
+
+/// Inbound messages after our latest outgoing one, in transcript order.
+///
+/// This is the unread seed for `--demo`. A hardcoded badge lied when the
+/// latest message in that chat was our own reply.
+pub fn incoming_since_last_outgoing(messages: &[Message]) -> usize {
+    let order = transcript_indices(messages);
+    let last_out = order.iter().rposition(|&idx| messages[idx].outgoing);
+    let tail = match last_out {
+        Some(pos) => &order[pos + 1..],
+        None => order.as_slice(),
+    };
+    tail.iter().filter(|&&idx| !messages[idx].outgoing).count()
+}
+
+/// Whether a just-inserted live message should increment a chat's badge.
+///
+/// History replay happens before `synced`. The open chat is read by being
+/// open. Outgoing echoes and duplicate deliveries never count.
+pub fn should_bump_unread(
+    selected: Option<&Thread>,
+    message_thread: &Thread,
+    inserted: bool,
+    outgoing: bool,
+    synced: bool,
+) -> bool {
+    inserted && !outgoing && synced && selected != Some(message_thread)
+}
+
+/// A demo (or any local) send id that does not collide with one already shown.
+pub fn next_message_id(existing: &[Message], now: u64) -> u64 {
+    let mut id = now;
+    while existing.iter().any(|message| message.id == id) {
+        id = id.saturating_add(1);
+    }
+    id
+}
+
+/// Chip counts for the sidebar. Both respect `query`, so the number on the
+/// chip matches the list that chip will show.
+pub struct FilterCounts {
+    pub unread: usize,
+    pub groups: usize,
+}
+
+pub fn filter_counts(chats: &[ChatEntry], query: &str) -> FilterCounts {
+    FilterCounts {
+        unread: chats
+            .iter()
+            .filter(|entry| entry.unread_count > 0 && chat_matches_query(entry, query))
+            .count(),
+        groups: chats
+            .iter()
+            .filter(|entry| entry.is_group && chat_matches_query(entry, query))
+            .count(),
+    }
+}
+
+/// Case-insensitive match against the title, member roster, every message
+/// body, sender labels, and attachment file names — not just the preview line.
+pub fn chat_matches_query(entry: &ChatEntry, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    if entry.title.to_lowercase().contains(&needle) {
+        return true;
+    }
+    if let Some(group) = &entry.group {
+        if group.members.iter().any(|member| {
+            member.name.to_lowercase().contains(&needle)
+                || member.aci.to_lowercase().contains(&needle)
+        }) {
+            return true;
+        }
+    }
+    entry.messages.iter().any(|message| {
+        message.body.to_lowercase().contains(&needle)
+            || message
+                .sender_name
+                .as_deref()
+                .is_some_and(|name| name.to_lowercase().contains(&needle))
+            || message.attachments.iter().any(|attachment| {
+                attachment
+                    .file_name
+                    .as_deref()
+                    .is_some_and(|name| name.to_lowercase().contains(&needle))
+                    || attachment_preview_label(attachment)
+                        .to_lowercase()
+                        .contains(&needle)
+            })
+    })
 }
 
 /// Indices into `chats` matching `filter` and case-insensitive `query`,
 /// sorted by most recent activity descending (with original order as tie-breaker).
 pub fn visible_chat_indices(chats: &[ChatEntry], query: &str, filter: ChatFilter) -> Vec<usize> {
-    let needle = query.trim().to_lowercase();
     let mut indices: Vec<usize> = chats
         .iter()
         .enumerate()
@@ -157,25 +331,7 @@ pub fn visible_chat_indices(chats: &[ChatEntry], query: &str, filter: ChatFilter
             ChatFilter::Unread => entry.unread_count > 0,
             ChatFilter::Groups => entry.is_group,
         })
-        .filter(|(_, entry)| {
-            if needle.is_empty() {
-                return true;
-            }
-            if entry.title.to_lowercase().contains(&needle) {
-                return true;
-            }
-            if let Some(group) = &entry.group {
-                if group
-                    .members
-                    .iter()
-                    .any(|m| m.name.to_lowercase().contains(&needle))
-                {
-                    return true;
-                }
-            }
-            let (_, preview) = chat_preview(entry);
-            preview.to_lowercase().contains(&needle)
-        })
+        .filter(|(_, entry)| chat_matches_query(entry, query))
         .map(|(idx, _)| idx)
         .collect();
 
@@ -189,7 +345,7 @@ pub fn visible_chat_indices(chats: &[ChatEntry], query: &str, filter: ChatFilter
 
 /// Single-line preview and optional outgoing delivery status for a chat row.
 pub fn chat_preview(entry: &ChatEntry) -> (Option<MessageStatus>, String) {
-    let Some(last) = entry.messages.last() else {
+    let Some(last) = latest_message(entry) else {
         return (None, String::new());
     };
     let status = last.status.filter(|_| last.outgoing);
@@ -208,15 +364,19 @@ pub fn chat_preview(entry: &ChatEntry) -> (Option<MessageStatus>, String) {
     };
 
     let preview = if entry.is_group && !last.outgoing {
-        if let Some(sender) = last.sender_name.as_deref().filter(|s| !s.is_empty()) {
-            let short = sender.split_whitespace().next().unwrap_or(sender);
+        let label = participant_label(
+            last.sender_name.as_deref().unwrap_or(""),
+            last.sender_aci.as_deref().unwrap_or(""),
+        );
+        if label == "?" {
+            content
+        } else {
+            let short = label.split_whitespace().next().unwrap_or(label.as_str());
             if content.is_empty() {
                 short.to_string()
             } else {
                 format!("{short}: {content}")
             }
-        } else {
-            content
         }
     } else {
         content
@@ -267,12 +427,6 @@ pub fn set_status(
     });
 }
 
-/// Record that a downloaded attachment is now on disk.
-///
-/// A download can finish after more messages arrived, so the message is
-/// found by id and the attachment by digest, not by position. Unknown
-/// combinations are ignored: the transcript may have changed since the
-/// download was requested.
 /// Record that a downloaded attachment is now on disk.
 ///
 /// A download can finish after more messages arrived, so the message is
@@ -880,6 +1034,262 @@ mod tests {
         assert_eq!(
             chat_preview(&photo_only),
             (Some(MessageStatus::Delivered), "Photo".into())
+        );
+    }
+
+    #[test]
+    fn preview_and_transcript_follow_sent_time_not_arrival_order() {
+        let thread = Thread::Contact(ACI.into());
+        let mut earlier = message(thread.clone(), 2, "earlier body", Some(ACI));
+        earlier.sent_at = 100;
+        let mut later = message(thread.clone(), 1, "later body", Some(ACI));
+        later.sent_at = 500;
+        // Stored newest-first, and `id` disagrees with `sent_at`.
+        let entry = ChatEntry {
+            thread: thread.clone(),
+            title: "Peer".into(),
+            is_group: false,
+            group: None,
+            unread_count: 0,
+            messages: vec![later, earlier.clone()],
+        };
+        assert_eq!(chat_preview(&entry).1, "later body");
+        assert_eq!(transcript_indices(&entry.messages), vec![1, 0]);
+        assert_eq!(last_activity_ts(&entry), 500);
+
+        let mut undated = earlier;
+        undated.sent_at = 0;
+        undated.id = 9_000;
+        undated.body = "by id".into();
+        assert_eq!(activity_ts(&undated), 9_000);
+    }
+
+    #[test]
+    fn search_finds_older_bodies_attachment_names_and_ignores_blank_queries() {
+        use blip_core::model::Attachment;
+
+        let thread = Thread::Group([1u8; 32]);
+        let entry = ChatEntry {
+            thread: thread.clone(),
+            title: "Club".into(),
+            is_group: true,
+            group: None,
+            unread_count: 2,
+            messages: vec![
+                Message {
+                    thread: thread.clone(),
+                    id: 1,
+                    sender_aci: Some("ada".into()),
+                    sender_name: Some("Ada".into()),
+                    body: "bringing the Bernoulli tables".into(),
+                    outgoing: false,
+                    status: None,
+                    sent_at: 1,
+                    attachments: Vec::new(),
+                    reactions: Vec::new(),
+                },
+                Message {
+                    thread,
+                    id: 2,
+                    sender_aci: Some("charles".into()),
+                    sender_name: Some("Charles".into()),
+                    body: String::new(),
+                    outgoing: false,
+                    status: None,
+                    sent_at: 2,
+                    attachments: vec![Attachment {
+                        content_type: "application/pdf".into(),
+                        file_name: Some("punch-card-diagrams.pdf".into()),
+                        size: Some(10),
+                        width: None,
+                        height: None,
+                        caption: None,
+                        digest: None,
+                        local_path: None,
+                        flags: 0,
+                    }],
+                    reactions: Vec::new(),
+                },
+            ],
+        };
+        let chats = vec![entry];
+        assert!(chat_matches_query(&chats[0], "  "));
+        assert!(chat_matches_query(&chats[0], "bernoulli"));
+        assert!(chat_matches_query(&chats[0], "PUNCH-CARD"));
+        assert_eq!(
+            visible_chat_indices(&chats, "bernoulli", ChatFilter::All),
+            vec![0]
+        );
+        assert!(visible_chat_indices(&chats, "nope", ChatFilter::All).is_empty());
+        assert_eq!(filter_counts(&chats, "bernoulli").unread, 1);
+        assert_eq!(filter_counts(&chats, "nope").unread, 0);
+        assert_eq!(filter_counts(&chats, "nope").groups, 0);
+        assert_eq!(filter_counts(&chats, "").groups, 1);
+    }
+
+    #[test]
+    fn empty_names_do_not_clobber_resolved_labels() {
+        use blip_core::GroupMember;
+
+        let thread = Thread::Group([7u8; 32]);
+        let mut chats = Vec::new();
+        push_message(&mut chats, message(thread.clone(), 1, "hello", Some(ACI)));
+        let expected_sender = format!("{ACI} name");
+        assert_eq!(
+            chats[0].messages[0].sender_name.as_deref(),
+            Some(expected_sender.as_str())
+        );
+
+        upsert_chat(
+            &mut chats,
+            Chat {
+                thread: thread.clone(),
+                title: "   ".into(),
+                is_group: true,
+                group: Some(GroupInfo {
+                    description: None,
+                    members: vec![GroupMember {
+                        aci: ACI.into(),
+                        name: "  ".into(),
+                        is_admin: false,
+                        is_self: false,
+                    }],
+                    pending_count: 0,
+                }),
+            },
+        );
+        assert!(
+            !is_placeholder_title(&chats[0].title) || chats[0].title.starts_with("group:"),
+            "blank title must not wipe the row, got {:?}",
+            chats[0].title
+        );
+        assert_eq!(
+            chats[0].messages[0].sender_name.as_deref(),
+            Some(expected_sender.as_str()),
+            "blank roster name must not wipe the sender"
+        );
+
+        let mut direct = Vec::new();
+        let mut named = message(Thread::Contact(ACI.into()), 3, "hi", Some(ACI));
+        named.sender_name = Some("Ada".into());
+        push_message(&mut direct, named);
+        // A real sender name is the row title. A later placeholder must not
+        // replace it or the name already on the message.
+        assert_eq!(direct[0].title, "Ada");
+        upsert_chat(
+            &mut direct,
+            Chat {
+                thread: Thread::Contact(ACI.into()),
+                title: "contact:should-not-stick".into(),
+                is_group: false,
+                group: None,
+            },
+        );
+        assert_eq!(direct[0].messages[0].sender_name.as_deref(), Some("Ada"));
+        assert_eq!(direct[0].title, "Ada");
+    }
+
+    #[test]
+    fn blank_sender_name_falls_back_to_the_thread_title() {
+        let mut chats = Vec::new();
+        let mut msg = message(Thread::Contact(ACI.into()), 1, "hi", Some(ACI));
+        msg.sender_name = Some("  ".into());
+        push_message(&mut chats, msg);
+        assert!(chats[0].title.starts_with("contact:"), "{}", chats[0].title);
+    }
+
+    #[test]
+    fn unread_bump_skips_history_the_open_chat_and_our_own_sends() {
+        let thread = Thread::Contact(ACI.into());
+        let other = Thread::NoteToSelf;
+        assert!(!should_bump_unread(None, &thread, true, false, false));
+        assert!(!should_bump_unread(
+            Some(&thread),
+            &thread,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_bump_unread(None, &thread, true, true, true));
+        assert!(!should_bump_unread(None, &thread, false, false, true));
+        assert!(should_bump_unread(Some(&other), &thread, true, false, true));
+        assert!(should_bump_unread(None, &thread, true, false, true));
+    }
+
+    #[test]
+    fn incoming_since_last_outgoing_uses_transcript_order() {
+        let thread = Thread::Contact(ACI.into());
+        let inbound = |id, sent_at, body: &str| {
+            let mut msg = message(thread.clone(), id, body, Some(ACI));
+            msg.sent_at = sent_at;
+            msg
+        };
+        let mut outgoing = outgoing_message(2, Some(MessageStatus::Sent));
+        outgoing.sent_at = 50;
+        // Arrival order is not time order: the reply is stored before an
+        // older inbound and after a newer one.
+        let messages = vec![inbound(3, 80, "after"), outgoing, inbound(1, 10, "before")];
+        assert_eq!(incoming_since_last_outgoing(&messages), 1);
+        assert_eq!(incoming_since_last_outgoing(&[]), 0);
+        assert_eq!(incoming_since_last_outgoing(&[inbound(1, 10, "only")]), 1);
+    }
+
+    #[test]
+    fn next_message_id_skips_ids_already_on_screen() {
+        let existing = vec![outgoing_message(5, None), outgoing_message(6, None)];
+        assert_eq!(next_message_id(&existing, 5), 7);
+        assert_eq!(next_message_id(&existing, 8), 8);
+        assert_eq!(next_message_id(&[], u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn participant_label_trims_and_falls_back_to_a_short_aci() {
+        assert_eq!(participant_label("  Ada Lovelace  ", "ada"), "Ada Lovelace");
+        assert_eq!(participant_label("   ", "charles-babbage"), "charles-");
+        assert_eq!(participant_label("", ""), "?");
+    }
+
+    #[test]
+    fn demo_fixtures_seed_truthful_unread_and_are_searchable() {
+        use blip_core::demo;
+
+        let chats = demo::sample_chats();
+        let mut seeded = Vec::new();
+        for chat in chats {
+            let messages = demo::sample_messages(&chat.thread);
+            let unread = incoming_since_last_outgoing(&messages);
+            seeded.push(ChatEntry {
+                thread: chat.thread,
+                title: chat.title,
+                is_group: chat.is_group,
+                group: chat.group,
+                messages,
+                unread_count: unread,
+            });
+        }
+        let group = seeded.iter().find(|c| c.is_group).expect("demo group");
+        let contact = seeded
+            .iter()
+            .find(|c| matches!(c.thread, Thread::Contact(_)))
+            .expect("demo contact");
+        let note = seeded
+            .iter()
+            .find(|c| matches!(c.thread, Thread::NoteToSelf))
+            .expect("note");
+        assert_eq!(
+            group.unread_count, 2,
+            "two inbound messages follow our reply"
+        );
+        assert_eq!(contact.unread_count, 1);
+        assert_eq!(note.unread_count, 0);
+        assert!(chat_matches_query(group, "Bernoulli"));
+        assert!(chat_matches_query(group, "punch-card"));
+        assert!(chat_matches_query(contact, "algebraic"));
+        assert!(chat_matches_query(note, "sunset"));
+        assert_eq!(
+            filter_counts(&seeded, "").unread,
+            2,
+            "group and Ada both have trailing inbound messages"
         );
     }
 }
