@@ -31,6 +31,18 @@ pub fn resolve_local_time(sent_at: u64, now: DateTime<Local>) -> Option<DateTime
     Some(now - Duration::minutes(minutes_ago))
 }
 
+/// Tolerance for minor peer clock skew across midnight so a message stamped a
+/// few minutes ahead of local time still labels as Today / time-of-day.
+const FUTURE_SKEW_TOLERANCE_SECS: i64 = 15 * 60;
+
+fn is_today_or_minor_skew(ts: DateTime<Local>, now: DateTime<Local>) -> bool {
+    let days_ago = now
+        .date_naive()
+        .signed_duration_since(ts.date_naive())
+        .num_days();
+    days_ago == 0 || (days_ago < 0 && (ts - now).num_seconds() <= FUTURE_SKEW_TOLERANCE_SECS)
+}
+
 /// Compact timestamp for a chat list row (`7:16 PM`, `Yesterday`, `Monday`,
 /// `Dec 7`, or `Dec 7, 2025`).
 pub fn format_chat_timestamp(sent_at: u64, now: DateTime<Local>) -> String {
@@ -41,7 +53,7 @@ pub fn format_chat_timestamp(sent_at: u64, now: DateTime<Local>) -> String {
     let date = ts.date_naive();
     let days_ago = today.signed_duration_since(date).num_days();
 
-    if days_ago == 0 {
+    if is_today_or_minor_skew(ts, now) {
         ts.format("%-I:%M %p").to_string()
     } else if days_ago == 1 {
         "Yesterday".to_string()
@@ -70,7 +82,7 @@ pub fn date_divider_label(sent_at: u64, now: DateTime<Local>) -> Option<String> 
     let date = ts.date_naive();
     let days_ago = today.signed_duration_since(date).num_days();
 
-    let label = if days_ago == 0 {
+    let label = if is_today_or_minor_skew(ts, now) {
         "Today".to_string()
     } else if days_ago == 1 {
         "Yesterday".to_string()
@@ -186,5 +198,22 @@ mod tests {
             "two steps is 6 minutes and must not group directly"
         );
         assert!(same_calendar_day(1_000, 2_090, now));
+    }
+
+    #[test]
+    fn slight_clock_skew_across_midnight_formats_as_today() {
+        let just_before_midnight = Local
+            .with_ymd_and_hms(2026, 12, 17, 23, 59, 0)
+            .single()
+            .expect("valid local datetime");
+        let two_min_ahead = (just_before_midnight + Duration::minutes(2)).timestamp_millis() as u64;
+        assert_eq!(
+            date_divider_label(two_min_ahead, just_before_midnight).as_deref(),
+            Some("Today")
+        );
+        assert_eq!(
+            format_chat_timestamp(two_min_ahead, just_before_midnight),
+            "12:01 AM"
+        );
     }
 }

@@ -5,22 +5,26 @@
 
 /// Which surface an unmodified Escape dismisses.
 ///
-/// The lightbox sits above everything. A focused search field is next, so
-/// Escape clears the query before it closes the group drawer behind it.
+/// The lightbox sits above everything, followed by an open quick-react bar,
+/// then a focused search field, then the group drawer behind them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeTarget {
     Lightbox,
+    QuickReact,
     Search,
     GroupDrawer,
 }
 
 pub fn escape_target(
     lightbox_open: bool,
+    quick_react_open: bool,
     search_focused: bool,
     group_drawer_open: bool,
 ) -> Option<EscapeTarget> {
     if lightbox_open {
         Some(EscapeTarget::Lightbox)
+    } else if quick_react_open {
+        Some(EscapeTarget::QuickReact)
     } else if search_focused {
         Some(EscapeTarget::Search)
     } else if group_drawer_open {
@@ -71,15 +75,22 @@ mod tests {
     #[test]
     fn escape_dismisses_only_the_topmost_layer() {
         assert_eq!(
-            escape_target(true, true, true),
+            escape_target(true, true, true, true),
             Some(EscapeTarget::Lightbox)
         );
-        assert_eq!(escape_target(false, true, true), Some(EscapeTarget::Search));
         assert_eq!(
-            escape_target(false, false, true),
+            escape_target(false, true, true, true),
+            Some(EscapeTarget::QuickReact)
+        );
+        assert_eq!(
+            escape_target(false, false, true, true),
+            Some(EscapeTarget::Search)
+        );
+        assert_eq!(
+            escape_target(false, false, false, true),
             Some(EscapeTarget::GroupDrawer)
         );
-        assert_eq!(escape_target(false, false, false), None);
+        assert_eq!(escape_target(false, false, false, false), None);
     }
 
     #[test]

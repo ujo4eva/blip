@@ -562,7 +562,9 @@ impl BlipApp {
                     path.display()
                 ));
             }
-            Ok(_) => self.composer.stage(&pending.thread, path),
+            Ok(meta) => self
+                .composer
+                .stage_with_size(&pending.thread, path, Some(meta.len())),
             Err(e) => self.last_error = Some(format!("{}: {e}", path.display())),
         }
     }
@@ -585,6 +587,7 @@ impl BlipApp {
             search_owns_escape(focused_is_search, focus_is_empty, search_had_focus);
         let Some(target) = escape_target(
             self.lightbox.is_some(),
+            self.reacting_to.is_some(),
             search_focused,
             self.show_group_info,
         ) else {
@@ -595,7 +598,11 @@ impl BlipApp {
             return;
         }
         match target {
-            EscapeTarget::Lightbox => self.lightbox = None,
+            EscapeTarget::Lightbox => {
+                self.lightbox = None;
+                self.thumbnails.clear_lightbox();
+            }
+            EscapeTarget::QuickReact => self.reacting_to = None,
             EscapeTarget::Search => {
                 self.search.clear();
                 ctx.memory_mut(|m| m.surrender_focus(search_id()));
@@ -757,6 +764,7 @@ impl eframe::App for BlipApp {
             Backend::Demo | Backend::Live { .. } => {
                 // Left sidebar.
                 let sidebar_status = self.sidebar_status();
+                let block_shortcuts = self.lightbox.is_some();
                 let sidebar_action = sidebar::show(
                     ctx,
                     &self.chats,
@@ -766,6 +774,7 @@ impl eframe::App for BlipApp {
                     &sidebar_status,
                     self.theme.mode,
                     self.theme.omarchy_active,
+                    block_shortcuts,
                     &palette,
                 );
                 if let Some(action) = sidebar_action {
@@ -835,8 +844,11 @@ impl eframe::App for BlipApp {
                     }
                 }
 
-                // Optional right-side Group Info inspector drawer.
-                if self.show_group_info {
+                // Optional right-side Group Info inspector drawer: docked on
+                // wide viewports, right-anchored overlay on compact viewports
+                // so the transcript keeps comfortable width down to 640px.
+                let compact_drawer = group_info::use_compact_drawer(ctx.viewport_rect().width());
+                if self.show_group_info && !compact_drawer {
                     let close_drawer = self
                         .selected
                         .and_then(|idx| self.chats.get(idx))
@@ -846,6 +858,7 @@ impl eframe::App for BlipApp {
                                 &chat.thread.to_string(),
                                 &chat.title,
                                 group,
+                                false,
                                 &palette,
                             ),
                             None => true,
@@ -877,12 +890,14 @@ impl eframe::App for BlipApp {
                         if let Some(chat) = selected.and_then(|idx| chats.get(idx)) {
                             let thread = chat.thread.clone();
                             let staged = composer.staged(&thread).map(|path| path.to_path_buf());
+                            let staged_size = composer.staged_size(&thread);
                             let draft = composer.draft_mut(&thread);
                             conv_actions = conversation::show(
                                 ui,
                                 chat,
                                 draft,
                                 staged.as_deref(),
+                                staged_size,
                                 picker.is_some(),
                                 thumbnails,
                                 downloading,
@@ -900,10 +915,31 @@ impl eframe::App for BlipApp {
                     self.apply_conversation_action(ctx, action);
                 }
 
+                if self.show_group_info && compact_drawer {
+                    let close_drawer = self
+                        .selected
+                        .and_then(|idx| self.chats.get(idx))
+                        .is_none_or(|chat| match &chat.group {
+                            Some(group) => group_info::show(
+                                ctx,
+                                &chat.thread.to_string(),
+                                &chat.title,
+                                group,
+                                true,
+                                &palette,
+                            ),
+                            None => true,
+                        });
+                    if close_drawer {
+                        self.show_group_info = false;
+                    }
+                }
+
                 // Full-window image lightbox overlay.
                 if let Some(item) = self.lightbox.clone() {
                     if conversation::show_lightbox(ctx, &item, &mut self.thumbnails, &palette) {
                         self.lightbox = None;
+                        self.thumbnails.clear_lightbox();
                     }
                 }
             }

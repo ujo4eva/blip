@@ -34,33 +34,39 @@ pub fn show(
     status: &str,
     theme_mode: ThemeMode,
     omarchy_active: bool,
+    block_shortcuts: bool,
     palette: &Palette,
 ) -> Option<SidebarAction> {
     let mut action: Option<SidebarAction> = None;
     let search_id = search_id();
 
     // Keyboard shortcuts: Ctrl/Cmd+K focuses search, Alt+Up/Down steps through
-    // visible chats. Ctrl+K is consumed so a focused composer doesn't see it.
+    // visible chats. Disabled while a modal lightbox is open so keypresses
+    // cannot leak into the sidebar or trigger hidden chat switches behind it.
     let visible = visible_chat_indices(chats, search, *filter);
-    let (focus_search, nav_delta) = ctx.input_mut(|i| {
-        let ctrl_k = (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::K);
-        if ctrl_k {
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
-            i.consume_key(egui::Modifiers::CTRL, egui::Key::K);
-        }
-        // Consume Alt+Up/Down. A focused search field or composer would
-        // otherwise move its cursor on the same press.
-        let alt_up = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp);
-        let alt_down = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown);
-        let delta = if alt_up {
-            -1_isize
-        } else if alt_down {
-            1_isize
-        } else {
-            0_isize
-        };
-        (ctrl_k, delta)
-    });
+    let (focus_search, nav_delta) = if block_shortcuts {
+        (false, 0_isize)
+    } else {
+        ctx.input_mut(|i| {
+            let ctrl_k = (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::K);
+            if ctrl_k {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::K);
+            }
+            // Consume Alt+Up/Down. A focused search field or composer would
+            // otherwise move its cursor on the same press.
+            let alt_up = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp);
+            let alt_down = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown);
+            let delta = if alt_up {
+                -1_isize
+            } else if alt_down {
+                1_isize
+            } else {
+                0_isize
+            };
+            (ctrl_k, delta)
+        })
+    };
     if let Some(next_pos) = keyboard_nav_index(
         selected.and_then(|sel| visible.iter().position(|&idx| idx == sel)),
         visible.len(),
@@ -72,10 +78,11 @@ pub fn show(
         }
     }
 
+    let max_sidebar_w = (ctx.viewport_rect().width() - 320.0).clamp(248.0, 420.0);
     egui::SidePanel::left("sidebar")
         .resizable(true)
-        .default_width(310.0)
-        .width_range(248.0..=420.0)
+        .default_width(310.0_f32.min(max_sidebar_w))
+        .width_range(248.0..=max_sidebar_w)
         .frame(
             egui::Frame::new()
                 .fill(palette.panel)

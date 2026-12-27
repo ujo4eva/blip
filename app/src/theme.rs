@@ -421,6 +421,7 @@ pub struct ThemeState {
     pub palette: Palette,
     pub omarchy_active: bool,
     omarchy_mtime: Option<SystemTime>,
+    last_system_dark: Option<bool>,
     last_check: Instant,
 }
 
@@ -432,6 +433,7 @@ impl ThemeState {
             palette: Palette::dark(),
             omarchy_active: false,
             omarchy_mtime: None,
+            last_system_dark: None,
             last_check: Instant::now() - OMARCHY_POLL_INTERVAL,
         };
         state.refresh(ctx, true);
@@ -445,6 +447,7 @@ impl ThemeState {
             palette: Palette::dark(),
             omarchy_active: false,
             omarchy_mtime: None,
+            last_system_dark: None,
             last_check: Instant::now(),
         }
     }
@@ -455,7 +458,7 @@ impl ThemeState {
         self.refresh(ctx, true);
     }
 
-    /// Periodically check whether Omarchy's active theme file changed.
+    /// Periodically check whether Omarchy's active theme file or OS theme changed.
     pub fn poll(&mut self, ctx: &egui::Context) {
         if self.mode != ThemeMode::Auto {
             return;
@@ -472,11 +475,13 @@ impl ThemeState {
             ThemeMode::Dark => {
                 self.omarchy_active = false;
                 self.omarchy_mtime = None;
+                self.last_system_dark = None;
                 Some(Palette::dark())
             }
             ThemeMode::Light => {
                 self.omarchy_active = false;
                 self.omarchy_mtime = None;
+                self.last_system_dark = None;
                 Some(Palette::light())
             }
             ThemeMode::Auto => {
@@ -485,19 +490,29 @@ impl ThemeState {
                     .as_deref()
                     .and_then(|p| std::fs::metadata(p).ok())
                     .and_then(|m| m.modified().ok());
-                if !force && mtime == self.omarchy_mtime && self.omarchy_active == path.is_some() {
+                let system_dark = ctx
+                    .input(|i| i.raw.system_theme)
+                    .map(|t| t == egui::Theme::Dark)
+                    .unwrap_or(true);
+                if !force
+                    && auto_theme_unchanged(
+                        self.omarchy_active,
+                        self.omarchy_mtime,
+                        self.last_system_dark,
+                        path.is_some(),
+                        mtime,
+                        system_dark,
+                    )
+                {
                     return;
                 }
                 self.omarchy_mtime = mtime;
+                self.last_system_dark = Some(system_dark);
                 if let Some(palette) = path.as_deref().and_then(load_omarchy_palette) {
                     self.omarchy_active = true;
                     Some(palette)
                 } else {
                     self.omarchy_active = false;
-                    let system_dark = ctx
-                        .input(|i| i.raw.system_theme)
-                        .map(|t| t == egui::Theme::Dark)
-                        .unwrap_or(true);
                     Some(if system_dark {
                         Palette::dark()
                     } else {
@@ -514,6 +529,20 @@ impl ThemeState {
             }
         }
     }
+}
+
+/// Whether `ThemeMode::Auto` has no Omarchy or OS Light/Dark change to apply.
+fn auto_theme_unchanged(
+    omarchy_active: bool,
+    omarchy_mtime: Option<SystemTime>,
+    last_system_dark: Option<bool>,
+    next_omarchy_present: bool,
+    next_mtime: Option<SystemTime>,
+    next_system_dark: bool,
+) -> bool {
+    omarchy_active == next_omarchy_present
+        && omarchy_mtime == next_mtime
+        && (omarchy_active || last_system_dark == Some(next_system_dark))
 }
 
 /// Helper for bold text using the registered [`FONT_BOLD`] family.
@@ -750,5 +779,29 @@ accent = "#2d6cdf"
         assert_eq!(ThemeMode::Auto.cycle(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.cycle(), ThemeMode::Light);
         assert_eq!(ThemeMode::Light.cycle(), ThemeMode::Auto);
+    }
+
+    #[test]
+    fn auto_theme_detects_os_dark_light_switches_without_omarchy() {
+        assert!(auto_theme_unchanged(
+            false,
+            None,
+            Some(true),
+            false,
+            None,
+            true
+        ));
+        assert!(
+            !auto_theme_unchanged(false, None, Some(true), false, None, false),
+            "OS flip dark -> light must trigger refresh"
+        );
+        assert!(
+            !auto_theme_unchanged(false, None, None, false, None, true),
+            "initial check with no cached system theme must refresh"
+        );
+        let t1 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+        let t2 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(20));
+        assert!(auto_theme_unchanged(true, t1, Some(true), true, t1, false));
+        assert!(!auto_theme_unchanged(true, t1, Some(true), true, t2, true));
     }
 }

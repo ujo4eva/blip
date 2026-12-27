@@ -279,50 +279,64 @@ pub struct FilterCounts {
 }
 
 pub fn filter_counts(chats: &[ChatEntry], query: &str) -> FilterCounts {
-    FilterCounts {
-        unread: chats
-            .iter()
-            .filter(|entry| entry.unread_count > 0 && chat_matches_query(entry, query))
-            .count(),
-        groups: chats
-            .iter()
-            .filter(|entry| entry.is_group && chat_matches_query(entry, query))
-            .count(),
+    let needle = query.trim().to_lowercase();
+    let mut unread = 0;
+    let mut groups = 0;
+    for entry in chats {
+        let is_unread = entry.unread_count > 0;
+        let is_group = entry.is_group;
+        if !is_unread && !is_group {
+            continue;
+        }
+        if needle.is_empty() || chat_matches_needle(entry, &needle) {
+            if is_unread {
+                unread += 1;
+            }
+            if is_group {
+                groups += 1;
+            }
+        }
     }
+    FilterCounts { unread, groups }
 }
 
 /// Case-insensitive match against the title, member roster, every message
 /// body, sender labels, and attachment file names — not just the preview line.
+#[cfg(test)]
 pub fn chat_matches_query(entry: &ChatEntry, query: &str) -> bool {
     let needle = query.trim().to_lowercase();
+    chat_matches_needle(entry, &needle)
+}
+
+fn chat_matches_needle(entry: &ChatEntry, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if entry.title.to_lowercase().contains(&needle) {
+    if entry.title.to_lowercase().contains(needle) {
         return true;
     }
     if let Some(group) = &entry.group {
         if group.members.iter().any(|member| {
-            member.name.to_lowercase().contains(&needle)
-                || member.aci.to_lowercase().contains(&needle)
+            member.name.to_lowercase().contains(needle)
+                || member.aci.to_lowercase().contains(needle)
         }) {
             return true;
         }
     }
     entry.messages.iter().any(|message| {
-        message.body.to_lowercase().contains(&needle)
+        message.body.to_lowercase().contains(needle)
             || message
                 .sender_name
                 .as_deref()
-                .is_some_and(|name| name.to_lowercase().contains(&needle))
+                .is_some_and(|name| name.to_lowercase().contains(needle))
             || message.attachments.iter().any(|attachment| {
                 attachment
                     .file_name
                     .as_deref()
-                    .is_some_and(|name| name.to_lowercase().contains(&needle))
+                    .is_some_and(|name| name.to_lowercase().contains(needle))
                     || attachment_preview_label(attachment)
                         .to_lowercase()
-                        .contains(&needle)
+                        .contains(needle)
             })
     })
 }
@@ -330,6 +344,7 @@ pub fn chat_matches_query(entry: &ChatEntry, query: &str) -> bool {
 /// Indices into `chats` matching `filter` and case-insensitive `query`,
 /// sorted by most recent activity descending (with original order as tie-breaker).
 pub fn visible_chat_indices(chats: &[ChatEntry], query: &str, filter: ChatFilter) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
     let mut indices: Vec<usize> = chats
         .iter()
         .enumerate()
@@ -338,7 +353,7 @@ pub fn visible_chat_indices(chats: &[ChatEntry], query: &str, filter: ChatFilter
             ChatFilter::Unread => entry.unread_count > 0,
             ChatFilter::Groups => entry.is_group,
         })
-        .filter(|(_, entry)| chat_matches_query(entry, query))
+        .filter(|(_, entry)| chat_matches_needle(entry, &needle))
         .map(|(idx, _)| idx)
         .collect();
 
