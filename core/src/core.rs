@@ -1,6 +1,10 @@
-use std::{env, fmt, fs, path::PathBuf, sync::mpsc, time::Duration};
+use std::{
+    env, fmt, fs,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
 
-use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{ContentBody, GroupContextV2, ReceiptMessage};
 use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
@@ -37,30 +41,120 @@ pub const CORE_STACK_SIZE: usize = 32 * 1024 * 1024;
 /// Pause between receive-stream reconnects.
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
-pub fn data_dir() -> PathBuf {
-    let home = env::var("HOME").expect("HOME not set");
-    PathBuf::from(home).join(".local/share/blip")
+/// Target OS conventions for [`data_dir_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataDirPlatform {
+    Linux,
+    MacOs,
+    Windows,
 }
 
-async fn open_store() -> Result<SqliteStore, String> {
-    let dir = data_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+/// Resolve the blip data directory from explicit environment values, pure so
+/// every platform's fallback chain is unit-testable without mutating env vars.
+pub fn data_dir_for(
+    platform: DataDirPlatform,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+    user_profile: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    match platform {
+        DataDirPlatform::Windows => {
+            let base = local_app_data
+                .filter(|v| !v.is_empty())
+                .or_else(|| user_profile.filter(|v| !v.is_empty()))
+                .ok_or_else(|| "LOCALAPPDATA / USERPROFILE not set".to_string())?;
+            Ok(PathBuf::from(base).join("blip"))
+        }
+        DataDirPlatform::MacOs => {
+            let home = home
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "HOME not set".to_string())?;
+            Ok(PathBuf::from(home).join("Library/Application Support/blip"))
+        }
+        DataDirPlatform::Linux => {
+            if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
+                return Ok(PathBuf::from(xdg).join("blip"));
+            }
+            let home = home
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "HOME not set".to_string())?;
+            Ok(PathBuf::from(home).join(".local/share/blip"))
+        }
+    }
+}
+
+/// Platform-appropriate directory for blip's local store and attachment cache.
+pub fn data_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let platform = DataDirPlatform::Windows;
+    #[cfg(target_os = "macos")]
+    let platform = DataDirPlatform::MacOs;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let platform = DataDirPlatform::Linux;
+
+    let xdg_data_home = env::var_os("XDG_DATA_HOME");
+    let home = env::var_os("HOME");
+    let local_app_data = env::var_os("LOCALAPPDATA");
+    let user_profile = env::var_os("USERPROFILE");
+    data_dir_for(
+        platform,
+        xdg_data_home.as_deref(),
+        home.as_deref(),
+        local_app_data.as_deref(),
+        user_profile.as_deref(),
+    )
+}
+
+/// Create `dir` (and any missing parents) and restrict it to owner-only
+/// (`0700`) on Unix so local keys, history, and cached files are not readable
+/// by other local users.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Restrict an existing file to owner read/write (`0600`) on Unix.
+pub fn restrict_private_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+async fn open_store(dir: &Path) -> Result<SqliteStore, String> {
+    ensure_private_dir(dir).map_err(|e| format!("data dir: {e}"))?;
     let db = dir.join("store.db3");
     let passphrase = env::var("BLIP_PASSPHRASE").ok();
-    SqliteStore::open_with_passphrase(
+    let store = SqliteStore::open_with_passphrase(
         &db.to_string_lossy(),
         passphrase.as_deref(),
         OnNewIdentity::Trust,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if db.exists() {
+        let _ = restrict_private_file(&db);
+    }
+    Ok(store)
 }
 
 /// Milliseconds since the epoch: the unit every Signal timestamp uses.
 pub fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .expect("time went backwards")
+        .unwrap_or_default()
         .as_millis() as u64
 }
 
@@ -78,11 +172,13 @@ pub fn read_receipt_body(message_id: u64) -> ContentBody {
 struct Session {
     manager: Manager<SqliteStore, Registered>,
     our_aci: String,
+    data_dir: PathBuf,
 }
 
 impl Session {
     async fn load() -> Result<Self, String> {
-        let store = open_store().await?;
+        let data_dir = data_dir()?;
+        let store = open_store(&data_dir).await?;
         let manager = Manager::load_registered(store)
             .await
             .map_err(|e| format!("not linked yet: {e:?}"))?;
@@ -90,6 +186,7 @@ impl Session {
         Ok(Self {
             manager,
             our_aci: aci.to_string(),
+            data_dir,
         })
     }
 
@@ -101,7 +198,7 @@ impl Session {
     /// send timestamp, with a short retry in case the save lands late.
     async fn sent_message_event(&self, thread: &Thread, sent_at: u64) -> Option<Message> {
         let store = self.manager.store();
-        let dir = crate::attachments::attachments_dir(&data_dir());
+        let dir = crate::attachments::attachments_dir(&self.data_dir);
         for _ in 0..3 {
             if let Some(mut message) = sent_message(store, thread, sent_at, &self.our_aci).await {
                 crate::attachments::fill_cached_paths(&mut message, &dir);
@@ -122,8 +219,8 @@ impl Session {
     ) -> Result<PathBuf, String> {
         use crate::attachments::{find_pointer, is_cached, write_cached};
 
-        let dir = crate::attachments::attachments_dir(&data_dir());
-        fs::create_dir_all(&dir).map_err(|e| format!("attachment cache: {e}"))?;
+        let dir = crate::attachments::attachments_dir(&self.data_dir);
+        ensure_private_dir(&dir).map_err(|e| format!("attachment cache: {e}"))?;
 
         // Resolve the request to a real stored pointer first: the cache is
         // named by digest, but a request that names no message we hold is
@@ -202,12 +299,24 @@ impl Session {
         path: &std::path::Path,
         caption: Option<String>,
     ) -> Result<u64, String> {
-        use crate::attachments::{attachment_message, read_for_upload};
+        use crate::attachments::{attachment_message, read_for_upload, StagedCacheFile};
 
         // Resolve the thread before uploading, so a bad thread costs nothing.
         from_thread(thread, &self.our_aci).map_err(|e| e.to_string())?;
 
         let (spec, bytes) = read_for_upload(path).map_err(|e| e.to_string())?;
+        // Stage the exact bytes we are about to upload before handing the
+        // buffer to `upload_attachment`, avoiding both a 100 MiB RAM clone and
+        // any TOCTOU mismatch if `path` changes on disk during upload.
+        let cache_dir = crate::attachments::attachments_dir(&self.data_dir);
+        let staged_cache = match StagedCacheFile::write(&cache_dir, &bytes) {
+            Ok(staged) => Some(staged),
+            Err(e) => {
+                tracing_like_error(&format!("staging sent attachment for cache: {e}"));
+                None
+            }
+        };
+
         // Outer error: session/protocol failure. Inner: the CDN upload.
         let pointer = self
             .manager
@@ -216,12 +325,14 @@ impl Session {
             .map_err(|e| format!("upload: {e:?}"))?
             .map_err(|e| format!("upload: {e}"))?;
 
-        // Seed the cache with the bytes we just sent, so the echo renders
-        // locally. Best effort: a failure here costs a later download, not
-        // the send.
-        if let Some(digest) = pointer.digest.as_deref().map(crate::messages::hex_digest) {
-            let dir = crate::attachments::attachments_dir(&data_dir());
-            if let Err(e) = crate::attachments::copy_into_cache(&dir, &digest, path) {
+        // Commit the staged upload bytes under the returned digest so the echo
+        // renders locally. Best effort: a failure here costs a later download,
+        // not the send.
+        if let (Some(staged), Some(digest)) = (
+            staged_cache,
+            pointer.digest.as_deref().map(crate::messages::hex_digest),
+        ) {
+            if let Err(e) = staged.commit(&digest) {
                 tracing_like_error(&format!("caching sent attachment: {e}"));
             }
         }
@@ -381,7 +492,14 @@ async fn async_main(
             stored_contents(session.manager.store(), &chat.thread, &session.our_aci).await
         {
             for content in contents {
-                for event in normalize(&content, &session.our_aci, session.manager.store()).await {
+                for event in normalize(
+                    &content,
+                    &session.our_aci,
+                    session.manager.store(),
+                    &session.data_dir,
+                )
+                .await
+                {
                     let _ = event_tx.send(event);
                 }
             }
@@ -391,6 +509,7 @@ async fn async_main(
     // The message stream has !Send futures: it must live on a LocalSet task.
     let stream_manager = session.manager.clone();
     let our_aci = session.our_aci.clone();
+    let stream_data_dir = session.data_dir.clone();
     let stream_events = event_tx.clone();
 
     let local = tokio::task::LocalSet::new();
@@ -420,6 +539,7 @@ async fn async_main(
             |received: Received| {
                 let store = store.clone();
                 let our_aci = our_aci.clone();
+                let data_dir = stream_data_dir.clone();
                 let event_tx = stream_events.clone();
                 async move {
                     match received {
@@ -438,7 +558,7 @@ async fn async_main(
                                 let chats = chat_list_from_store(&store, &our_aci).await;
                                 let _ = event_tx.send(Event::Chats(chats));
                             }
-                            for event in normalize(content, &our_aci, &store).await {
+                            for event in normalize(content, &our_aci, &store, &data_dir).await {
                                 let _ = event_tx.send(event);
                             }
                         }
@@ -604,6 +724,7 @@ async fn normalize<S: ContentsStore>(
     content: &presage::libsignal_service::content::Content,
     our_aci: &str,
     store: &S,
+    data_dir: &Path,
 ) -> Vec<Event> {
     let mut events: Vec<Event> = receipt_statuses(content, our_aci)
         .into_iter()
@@ -628,7 +749,7 @@ async fn normalize<S: ContentsStore>(
         }
     };
     if let Some(mut message) = message_from_content(content, our_aci, sender_name.clone()) {
-        let dir = crate::attachments::attachments_dir(&data_dir());
+        let dir = crate::attachments::attachments_dir(data_dir);
         crate::attachments::fill_cached_paths(&mut message, &dir);
         events.push(Event::Message(message));
     }
@@ -644,9 +765,4 @@ async fn normalize<S: ContentsStore>(
         });
     }
     events
-}
-
-#[allow(dead_code)]
-fn unused_signal_servers() -> SignalServers {
-    SignalServers::Production
 }

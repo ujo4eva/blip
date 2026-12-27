@@ -20,7 +20,7 @@ mod common;
 use blip_core::attachments::{
     attachment_message, attachment_spec, cache_path, content_type_for, copy_into_cache,
     fill_cached_paths, find_pointer, is_cached, read_for_upload, validate_digest, write_cached,
-    AttachmentError, MAX_ATTACHMENT_BYTES,
+    AttachmentError, StagedCacheFile, MAX_ATTACHMENT_BYTES,
 };
 use blip_core::model::Thread;
 use blip_core::{message_from_content, sent_message, stored_contents};
@@ -490,4 +490,57 @@ fn a_sent_file_is_copied_into_the_cache() {
         copy_into_cache(&cache, "../escape", &src),
         Err(AttachmentError::InvalidDigest)
     ));
+}
+
+#[test]
+fn cache_files_and_directory_have_private_permissions_and_clean_staging() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = dir.path().join("attachments");
+    let d1 = "11".repeat(32);
+    let d2 = "22".repeat(32);
+    let d3 = "33".repeat(32);
+
+    let p1 = write_cached(&cache, &d1, b"secret-download").expect("write_cached");
+
+    let src = dir.path().join("world-readable.txt");
+    std::fs::write(&src, b"secret-upload").expect("write src");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let p2 = copy_into_cache(&cache, &d2, &src).expect("copy_into_cache");
+
+    // Staged upload commits exact bytes and cleans up on drop if uncommitted.
+    let staged = StagedCacheFile::write(&cache, b"exact-uploaded-bytes").expect("stage");
+    let p3 = staged.commit(&d3).expect("commit");
+    assert_eq!(std::fs::read(&p3).unwrap(), b"exact-uploaded-bytes");
+
+    {
+        let _uncommitted = StagedCacheFile::write(&cache, b"abandoned").expect("stage abandoned");
+    }
+    let bad = StagedCacheFile::write(&cache, b"bad-digest").expect("stage bad");
+    assert!(matches!(
+        bad.commit("../bad"),
+        Err(AttachmentError::InvalidDigest)
+    ));
+
+    // No lingering `.part` files in the cache directory.
+    let lingering: Vec<_> = std::fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        .collect();
+    assert!(lingering.is_empty(), "lingering .part files: {lingering:?}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "cache dir must be owner-only");
+        for path in [&p1, &p2, &p3] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must be 0600", path.display());
+        }
+    }
 }

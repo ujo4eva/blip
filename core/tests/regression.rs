@@ -315,3 +315,73 @@ async fn stream_items_and_commands_interleave() {
         })
         .await;
 }
+
+/// Bug: `data_dir()` called `env::var("HOME").expect(...)`, panicking on
+/// Windows and ignoring `XDG_DATA_HOME` on Linux / Application Support on macOS.
+#[test]
+fn data_dir_resolves_per_platform_and_returns_error_when_unset() {
+    use blip_core::core::{data_dir_for, DataDirPlatform};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    let os = OsStr::new;
+
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::Linux,
+            Some(os("/custom/xdg")),
+            Some(os("/home/alice")),
+            None,
+            None,
+        ),
+        Ok(PathBuf::from("/custom/xdg/blip"))
+    );
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::Linux,
+            Some(os("")),
+            Some(os("/home/alice")),
+            None,
+            None,
+        ),
+        Ok(PathBuf::from("/home/alice/.local/share/blip")),
+        "empty XDG_DATA_HOME falls back to HOME"
+    );
+    assert!(data_dir_for(DataDirPlatform::Linux, None, None, None, None).is_err());
+
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::MacOs,
+            Some(os("/ignored")),
+            Some(os("/Users/alice")),
+            None,
+            None,
+        ),
+        Ok(PathBuf::from(
+            "/Users/alice/Library/Application Support/blip"
+        ))
+    );
+    assert!(data_dir_for(DataDirPlatform::MacOs, None, None, None, None).is_err());
+
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::Windows,
+            None,
+            None,
+            Some(os("C:\\Users\\alice\\AppData\\Local")),
+            Some(os("C:\\Users\\alice")),
+        ),
+        Ok(PathBuf::from("C:\\Users\\alice\\AppData\\Local").join("blip"))
+    );
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::Windows,
+            None,
+            None,
+            Some(os("")),
+            Some(os("C:\\Users\\alice")),
+        ),
+        Ok(PathBuf::from("C:\\Users\\alice").join("blip"))
+    );
+    assert!(data_dir_for(DataDirPlatform::Windows, None, None, None, None).is_err());
+}
