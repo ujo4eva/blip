@@ -130,6 +130,8 @@ fn wait_for_sync(core: &SignalCore) -> Result<(Vec<Chat>, Vec<Message>)> {
             Event::Chats(list) => chats = list,
             Event::Message(m) => messages.push(m),
             Event::Synced => return Ok((chats, messages)),
+            Event::Unlinked(e) => bail!("session: {e}"),
+            Event::Reconnecting(e) => eprintln!("(core reconnecting) {e}"),
             Event::Error(e) if e.starts_with("session:") => bail!("{e}"),
             Event::Error(e) => eprintln!("(core) {e}"),
             _ => {}
@@ -160,6 +162,7 @@ fn wait_for_reaction_echo(
                 }
                 return Ok(());
             }
+            Event::ReactionFailed { error, .. } => bail!("{error}"),
             Event::Error(e) if e.starts_with("send reaction:") => bail!("{e}"),
             Event::Error(e) => eprintln!("(core) {e}"),
             _ => {}

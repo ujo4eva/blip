@@ -88,6 +88,8 @@ fn wait_for_sync(core: &SignalCore) -> Result<Vec<Chat>> {
             Event::Linked { phone, .. } => println!("linked as {phone}"),
             Event::Chats(list) => chats = list,
             Event::Synced => return Ok(chats),
+            Event::Unlinked(e) => bail!("session: {e}"),
+            Event::Reconnecting(e) => eprintln!("(core reconnecting) {e}"),
             Event::Error(e) if e.starts_with("session:") => bail!("{e}"),
             Event::Error(e) => eprintln!("(core) {e}"),
             _ => {}
@@ -112,6 +114,7 @@ fn wait_for_echo(core: &SignalCore, thread: &Thread) -> Result<u64> {
                 );
                 return Ok(m.id);
             }
+            Event::SendFailed { error, .. } => bail!("{error}"),
             Event::Error(e) if e.starts_with("send attachment:") => bail!("{e}"),
             Event::Error(e) => eprintln!("(core) {e}"),
             _ => {}

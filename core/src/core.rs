@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use presage::libsignal_service::content::{ContentBody, GroupContextV2, ReceiptMessage};
+use presage::libsignal_service::content::{
+    AttachmentPointer, ContentBody, GroupContextV2, ReceiptMessage,
+};
 use presage::libsignal_service::protocol::Aci;
 use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
@@ -20,8 +22,8 @@ use presage_store_sqlite::SqliteStore;
 
 use crate::commands::Command;
 use crate::events::Event;
-use crate::messages::message_from_content;
-use crate::model::{Chat, Message, Thread};
+use crate::messages::{attachment_from_pointer, message_from_content};
+use crate::model::{Attachment, Chat, Message, MessageStatus, Thread};
 use crate::reactions::reaction_from_content;
 use crate::receipts::receipt_statuses;
 use crate::store::{
@@ -173,6 +175,44 @@ pub fn read_receipt_body(message_id: u64) -> ContentBody {
     })
 }
 
+/// Fallback outgoing [`Message`] synthesized when a send succeeded on the
+/// wire but `presage`'s SQLite write was not visible within the echo retry
+/// window, so sent messages and upload status indicators never vanish.
+pub fn fallback_sent_message(
+    thread: &Thread,
+    sent_at: u64,
+    body: String,
+    attachment: Option<Attachment>,
+) -> Message {
+    Message {
+        thread: thread.clone(),
+        id: sent_at,
+        sender_aci: None,
+        sender_name: None,
+        body,
+        outgoing: true,
+        status: Some(MessageStatus::Sent),
+        sent_at,
+        attachments: attachment.into_iter().collect(),
+        reactions: Vec::new(),
+    }
+}
+
+enum SessionLoadError {
+    /// No registration data exists in the local store yet.
+    Unlinked(String),
+    /// Store open or session load failed for another reason (e.g. bad passphrase).
+    Fatal(String),
+}
+
+struct UploadedAttachment {
+    thread: Thread,
+    path: PathBuf,
+    caption: Option<String>,
+    pointer: AttachmentPointer,
+    cached_path: Option<PathBuf>,
+}
+
 struct Session {
     manager: Manager<SqliteStore, Registered>,
     our_aci: String,
@@ -180,12 +220,17 @@ struct Session {
 }
 
 impl Session {
-    async fn load() -> Result<Self, String> {
-        let data_dir = data_dir()?;
-        let store = open_store(&data_dir).await?;
-        let manager = Manager::load_registered(store)
+    async fn load() -> Result<Self, SessionLoadError> {
+        let data_dir = data_dir().map_err(SessionLoadError::Fatal)?;
+        let store = open_store(&data_dir)
             .await
-            .map_err(|e| format!("not linked yet: {e:?}"))?;
+            .map_err(SessionLoadError::Fatal)?;
+        let manager = Manager::load_registered(store).await.map_err(|e| match e {
+            presage::Error::NotYetRegisteredError => {
+                SessionLoadError::Unlinked("not linked yet".to_string())
+            }
+            other => SessionLoadError::Fatal(format!("load registered: {other:?}")),
+        })?;
         let aci = manager.registration_data().service_ids.aci;
         Ok(Self {
             manager,
@@ -211,48 +256,6 @@ impl Session {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         None
-    }
-
-    /// Download an attachment into the digest-keyed cache, or report that
-    /// it is already there.
-    async fn download_attachment(
-        &self,
-        thread: &Thread,
-        message_id: u64,
-        digest: &str,
-    ) -> Result<PathBuf, String> {
-        use crate::attachments::{find_pointer, is_cached, write_cached};
-
-        let dir = crate::attachments::attachments_dir(&self.data_dir);
-        ensure_private_dir(&dir).map_err(|e| format!("attachment cache: {e}"))?;
-
-        // Resolve the request to a real stored pointer first: the cache is
-        // named by digest, but a request that names no message we hold is
-        // an error even if the bytes happen to be cached.
-        let pointer = find_pointer(
-            self.manager.store(),
-            thread,
-            &self.our_aci,
-            message_id,
-            digest,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-        if let Some(path) = is_cached(&dir, digest) {
-            return Ok(path);
-        }
-
-        // Downloads and decrypts, and verifies the SHA-256 digest against
-        // `pointer.digest`, so the cached bytes are what the sender hashed.
-        // The pointer carries the per-file encryption key, sourced from the
-        // store at this moment and kept out of any persistence or log.
-        let bytes = self
-            .manager
-            .get_attachment(&pointer)
-            .await
-            .map_err(|e| format!("attachment download: {e:?}"))?;
-        write_cached(&dir, digest, &bytes).map_err(|e| e.to_string())
     }
 
     /// Tell the peer we read up to `message_id` in a thread.
@@ -292,54 +295,15 @@ impl Session {
         Ok(timestamp)
     }
 
-    /// Upload one file and send it, with an optional caption as the body;
+    /// Deliver an already-uploaded attachment pointer as a Signal message;
     /// returns the message timestamp on success.
-    ///
-    /// The size cap is enforced before the file is read. The echo then comes
-    /// back through the same store lookup as text (M4 spec, decision 6).
-    async fn send_attachment(
+    async fn deliver_uploaded_attachment(
         &mut self,
         thread: &Thread,
-        path: &std::path::Path,
+        pointer: AttachmentPointer,
         caption: Option<String>,
     ) -> Result<u64, String> {
-        use crate::attachments::{attachment_message, read_for_upload, StagedCacheFile};
-
-        // Resolve the thread before uploading, so a bad thread costs nothing.
-        from_thread(thread, &self.our_aci).map_err(|e| e.to_string())?;
-
-        let (spec, bytes) = read_for_upload(path).map_err(|e| e.to_string())?;
-        // Stage the exact bytes we are about to upload before handing the
-        // buffer to `upload_attachment`, avoiding both a 100 MiB RAM clone and
-        // any TOCTOU mismatch if `path` changes on disk during upload.
-        let cache_dir = crate::attachments::attachments_dir(&self.data_dir);
-        let staged_cache = match StagedCacheFile::write(&cache_dir, &bytes) {
-            Ok(staged) => Some(staged),
-            Err(e) => {
-                tracing_like_error(&format!("staging sent attachment for cache: {e}"));
-                None
-            }
-        };
-
-        // Outer error: session/protocol failure. Inner: the CDN upload.
-        let pointer = self
-            .manager
-            .upload_attachment(spec, bytes)
-            .await
-            .map_err(|e| format!("upload: {e:?}"))?
-            .map_err(|e| format!("upload: {e}"))?;
-
-        // Commit the staged upload bytes under the returned digest so the echo
-        // renders locally. Best effort: a failure here costs a later download,
-        // not the send.
-        if let (Some(staged), Some(digest)) = (
-            staged_cache,
-            pointer.digest.as_deref().map(crate::messages::hex_digest),
-        ) {
-            if let Err(e) = staged.commit(&digest) {
-                tracing_like_error(&format!("caching sent attachment: {e}"));
-            }
-        }
+        use crate::attachments::attachment_message;
 
         let timestamp = now_millis();
         let message = attachment_message(pointer, caption, timestamp);
@@ -443,7 +407,7 @@ pub struct SignalCore {
 
 impl SignalCore {
     /// Spawn the core thread asynchronously; session load results arrive as
-    /// [`Event`]s (`Linked` or an error).
+    /// [`Event`]s (`Linked`, `Unlinked`, or `Error`).
     pub fn spawn() -> Result<Self, String> {
         let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -474,9 +438,14 @@ async fn async_main(
 ) {
     let mut session = match Session::load().await {
         Ok(s) => s,
-        Err(e) => {
+        Err(SessionLoadError::Unlinked(reason)) => {
+            let _ = event_tx.send(Event::Unlinked(reason));
+            drain_until_shutdown(command_rx, &event_tx).await;
+            return;
+        }
+        Err(SessionLoadError::Fatal(e)) => {
             let _ = event_tx.send(Event::Error(format!("session: {e}")));
-            drain_until_shutdown(command_rx).await;
+            drain_until_shutdown(command_rx, &event_tx).await;
             return;
         }
     };
@@ -529,6 +498,7 @@ async fn async_main(
     hydrator.trigger(&local);
 
     let stream_hydrator = hydrator.clone();
+    let stream_events_err = event_tx.clone();
     let command_task = local.spawn_local(async move {
         let store = stream_manager.store().clone();
         run_stream_loop(
@@ -578,113 +548,315 @@ async fn async_main(
                     }
                 }
             },
-            tracing_like_error,
+            move |err| {
+                tracing_like_error(err);
+                let _ = stream_events_err.send(Event::Reconnecting(err.to_string()));
+            },
         )
         .await;
     });
 
+    // Attachment downloads and CDN uploads run as spawned LocalSet tasks so a
+    // slow media transfer never blocks text sends, reactions, read receipts, or
+    // shutdown. Completed CDN uploads flow back into this loop so Signal
+    // ratchet mutations (`send_data_message`) remain strictly serialized.
+    let (upload_done_tx, mut upload_done_rx) =
+        tokio::sync::mpsc::unbounded_channel::<UploadedAttachment>();
+    let mut transfer_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
     // Process commands until ShutDown, on the same LocalSet.
     local
-        .run_until(async move {
-            while let Some(command) = command_rx.recv().await {
-                match command {
-                    Command::SendText { thread, body } => {
-                        match session.send_text(&thread, &body).await {
-                            Ok(sent_at) => {
-                                match session.sent_message_event(&thread, sent_at).await {
-                                    Some(message) => {
+        .run_until(async {
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_cmd = command_rx.recv() => {
+                        let Some(command) = maybe_cmd else {
+                            break;
+                        };
+                        match command {
+                            Command::SendText { thread, body } => {
+                                match session.send_text(&thread, &body).await {
+                                    Ok(sent_at) => {
+                                        let message = match session.sent_message_event(&thread, sent_at).await {
+                                            Some(message) => message,
+                                            None => {
+                                                tracing_like_error("send echo not found in store; emitting fallback");
+                                                fallback_sent_message(&thread, sent_at, body, None)
+                                            }
+                                        };
                                         let _ = event_tx.send(Event::Message(message));
                                     }
-                                    None => tracing_like_error("send echo not found in store"),
+                                    Err(e) => {
+                                        let _ = event_tx.send(Event::SendFailed {
+                                            thread,
+                                            body,
+                                            path: None,
+                                            error: format!("send: {e}"),
+                                        });
+                                    }
                                 }
                             }
-                            Err(e) => {
-                                let _ = event_tx.send(Event::Error(format!("send: {e}")));
+                            Command::Link { .. } => {
+                                let _ = event_tx.send(Event::Error(
+                                    "already linked - unlink first".to_string(),
+                                ));
                             }
-                        }
-                    }
-                    Command::Link { .. } => {
-                        let _ = event_tx
-                            .send(Event::Error("already linked - unlink first".to_string()));
-                    }
-                    Command::MarkRead { thread } => {
-                        let store = session.manager.store();
-                        match last_inbound_message_id(store, &thread, &session.our_aci).await {
-                            // Nothing new to acknowledge: stay quiet rather
-                            // than send a receipt for a message we never saw.
-                            None => {}
-                            Some(message_id) => {
-                                if let Err(e) = session.mark_read(&thread, message_id).await {
-                                    let _ = event_tx.send(Event::Error(format!("mark read: {e}")));
+                            Command::MarkRead { thread } => {
+                                let store = session.manager.store();
+                                match last_inbound_message_id(store, &thread, &session.our_aci).await {
+                                    // Nothing new to acknowledge: stay quiet rather
+                                    // than send a receipt for a message we never saw.
+                                    None => {}
+                                    Some(message_id) => {
+                                        if let Err(e) = session.mark_read(&thread, message_id).await {
+                                            let _ = event_tx.send(Event::Error(format!("mark read: {e}")));
+                                        }
+                                    }
                                 }
                             }
+                            Command::SendReaction {
+                                thread,
+                                target_message_id,
+                                emoji,
+                            } => match session
+                                .send_reaction(&thread, target_message_id, &emoji)
+                                .await
+                            {
+                                Ok(event) => {
+                                    let _ = event_tx.send(event);
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(Event::ReactionFailed {
+                                        thread,
+                                        target_message_id,
+                                        error: format!("send reaction: {e}"),
+                                    });
+                                }
+                            },
+                            Command::SendAttachment {
+                                thread,
+                                path,
+                                caption,
+                            } => {
+                                // Validate the thread up front so invalid targets fail fast.
+                                if let Err(e) = from_thread(&thread, &session.our_aci) {
+                                    let _ = event_tx.send(Event::SendFailed {
+                                        thread,
+                                        body: caption.unwrap_or_default(),
+                                        path: Some(path),
+                                        error: format!("send attachment: {e}"),
+                                    });
+                                    continue;
+                                }
+                                transfer_tasks.retain(|handle| !handle.is_finished());
+                                let manager = session.manager.clone();
+                                let data_dir = session.data_dir.clone();
+                                let tx = upload_done_tx.clone();
+                                let events = event_tx.clone();
+                                transfer_tasks.push(tokio::task::spawn_local(async move {
+                                    match upload_attachment_for_send(&manager, &data_dir, &path).await {
+                                        Ok((pointer, cached_path)) => {
+                                            let _ = tx.send(UploadedAttachment {
+                                                thread,
+                                                path,
+                                                caption,
+                                                pointer,
+                                                cached_path,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = events.send(Event::SendFailed {
+                                                thread,
+                                                body: caption.unwrap_or_default(),
+                                                path: Some(path),
+                                                error: format!("send attachment: {e}"),
+                                            });
+                                        }
+                                    }
+                                }));
+                            }
+                            Command::DownloadAttachment {
+                                thread,
+                                message_id,
+                                digest,
+                            } => {
+                                transfer_tasks.retain(|handle| !handle.is_finished());
+                                let manager = session.manager.clone();
+                                let our_aci = session.our_aci.clone();
+                                let data_dir = session.data_dir.clone();
+                                let events = event_tx.clone();
+                                transfer_tasks.push(tokio::task::spawn_local(async move {
+                                    match download_attachment_with(
+                                        &manager,
+                                        &our_aci,
+                                        &data_dir,
+                                        &thread,
+                                        message_id,
+                                        &digest,
+                                    )
+                                    .await
+                                    {
+                                        Ok(path) => {
+                                            let _ = events.send(Event::AttachmentReady {
+                                                thread,
+                                                message_id,
+                                                digest,
+                                                path,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = events.send(Event::AttachmentFailed {
+                                                thread,
+                                                message_id,
+                                                digest,
+                                                error: e,
+                                            });
+                                        }
+                                    }
+                                }));
+                            }
+                            Command::ShutDown => break,
                         }
                     }
-                    Command::SendReaction {
-                        thread,
-                        target_message_id,
-                        emoji,
-                    } => match session
-                        .send_reaction(&thread, target_message_id, &emoji)
-                        .await
-                    {
-                        Ok(event) => {
-                            let _ = event_tx.send(event);
-                        }
-                        Err(e) => {
-                            let _ = event_tx.send(Event::Error(format!("send reaction: {e}")));
-                        }
-                    },
-                    Command::SendAttachment {
-                        thread,
-                        path,
-                        caption,
-                    } => match session.send_attachment(&thread, &path, caption).await {
-                        Ok(sent_at) => match session.sent_message_event(&thread, sent_at).await {
-                            Some(message) => {
-                                let _ = event_tx.send(Event::Message(message));
-                            }
-                            None => tracing_like_error("attachment echo not found in store"),
-                        },
-                        Err(e) => {
-                            let _ = event_tx.send(Event::Error(format!("send attachment: {e}")));
-                        }
-                    },
-                    Command::DownloadAttachment {
-                        thread,
-                        message_id,
-                        digest,
-                    } => {
+                    Some(uploaded) = upload_done_rx.recv() => {
+                        let UploadedAttachment {
+                            thread,
+                            path,
+                            caption,
+                            pointer,
+                            cached_path,
+                        } = uploaded;
+                        let mut fallback_att = attachment_from_pointer(&pointer);
+                        fallback_att.local_path = cached_path;
                         match session
-                            .download_attachment(&thread, message_id, &digest)
+                            .deliver_uploaded_attachment(&thread, pointer, caption.clone())
                             .await
                         {
-                            Ok(path) => {
-                                let _ = event_tx.send(Event::AttachmentReady {
-                                    thread,
-                                    message_id,
-                                    digest,
-                                    path,
-                                });
+                            Ok(sent_at) => {
+                                let message = match session.sent_message_event(&thread, sent_at).await {
+                                    Some(message) => message,
+                                    None => {
+                                        tracing_like_error(
+                                            "attachment echo not found in store; emitting fallback",
+                                        );
+                                        fallback_sent_message(
+                                            &thread,
+                                            sent_at,
+                                            caption.unwrap_or_default(),
+                                            Some(fallback_att),
+                                        )
+                                    }
+                                };
+                                let _ = event_tx.send(Event::Message(message));
                             }
                             Err(e) => {
-                                let _ = event_tx.send(Event::AttachmentFailed {
+                                let _ = event_tx.send(Event::SendFailed {
                                     thread,
-                                    message_id,
-                                    digest,
-                                    error: e.to_string(),
+                                    body: caption.unwrap_or_default(),
+                                    path: Some(path),
+                                    error: format!("send attachment: {e}"),
                                 });
                             }
                         }
                     }
-                    Command::ShutDown => break,
                 }
             }
         })
         .await;
 
+    for task in transfer_tasks {
+        task.abort();
+    }
     command_task.abort();
     hydrator.abort();
+}
+
+/// Read, stage, upload to Signal CDN, and atomically commit an outgoing
+/// attachment into the local cache. Runs concurrently on the core `LocalSet`.
+async fn upload_attachment_for_send(
+    manager: &Manager<SqliteStore, Registered>,
+    data_dir: &Path,
+    path: &Path,
+) -> Result<(AttachmentPointer, Option<PathBuf>), String> {
+    use crate::attachments::{read_for_upload, StagedCacheFile};
+
+    let (spec, bytes) = read_for_upload(path).map_err(|e| e.to_string())?;
+    // Stage the exact bytes we are about to upload before handing the buffer to
+    // `upload_attachment`, avoiding both a 100 MiB RAM clone and any TOCTOU
+    // mismatch if `path` changes on disk during upload.
+    let cache_dir = crate::attachments::attachments_dir(data_dir);
+    let staged_cache = match StagedCacheFile::write(&cache_dir, &bytes) {
+        Ok(staged) => Some(staged),
+        Err(e) => {
+            tracing_like_error(&format!("staging sent attachment for cache: {e}"));
+            None
+        }
+    };
+
+    // Outer error: session/protocol failure. Inner: the CDN upload.
+    let pointer = manager
+        .upload_attachment(spec, bytes)
+        .await
+        .map_err(|e| format!("upload: {e:?}"))?
+        .map_err(|e| format!("upload: {e}"))?;
+
+    // Commit the staged upload bytes under the returned digest so the echo
+    // renders locally. Best effort: a failure here costs a later download, not
+    // the send.
+    let cached_path = if let (Some(staged), Some(digest)) = (
+        staged_cache,
+        pointer.digest.as_deref().map(crate::messages::hex_digest),
+    ) {
+        match staged.commit(&digest) {
+            Ok(committed) => Some(committed),
+            Err(e) => {
+                tracing_like_error(&format!("caching sent attachment: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok((pointer, cached_path))
+}
+
+/// Download and decrypt one stored attachment into the digest-keyed cache.
+/// Runs concurrently on the core `LocalSet`.
+async fn download_attachment_with(
+    manager: &Manager<SqliteStore, Registered>,
+    our_aci: &str,
+    data_dir: &Path,
+    thread: &Thread,
+    message_id: u64,
+    digest: &str,
+) -> Result<PathBuf, String> {
+    use crate::attachments::{find_pointer, is_cached, write_cached};
+
+    let dir = crate::attachments::attachments_dir(data_dir);
+    ensure_private_dir(&dir).map_err(|e| format!("attachment cache: {e}"))?;
+
+    // Resolve the request to a real stored pointer first: the cache is named
+    // by digest, but a request that names no message we hold is an error even
+    // if the bytes happen to be cached.
+    let pointer = find_pointer(manager.store(), thread, our_aci, message_id, digest)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(path) = is_cached(&dir, digest) {
+        return Ok(path);
+    }
+
+    // Downloads and decrypts, and verifies the SHA-256 digest against
+    // `pointer.digest`, so the cached bytes are what the sender hashed.
+    // The pointer carries the per-file encryption key, sourced from the store
+    // at this moment and kept out of any persistence or log.
+    let bytes = manager
+        .get_attachment(&pointer)
+        .await
+        .map_err(|e| format!("attachment download: {e:?}"))?;
+    write_cached(&dir, digest, &bytes).map_err(|e| e.to_string())
 }
 
 struct ProfileHydratorState {
@@ -793,10 +965,20 @@ impl ProfileHydrator {
     }
 }
 
-async fn drain_until_shutdown(mut command_rx: tokio::sync::mpsc::UnboundedReceiver<Command>) {
+async fn drain_until_shutdown(
+    mut command_rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
+    event_tx: &mpsc::Sender<Event>,
+) {
     while let Some(command) = command_rx.recv().await {
-        if matches!(command, Command::ShutDown) {
-            break;
+        match command {
+            Command::Link { .. } => {
+                let _ = event_tx.send(Event::LinkFailed(
+                    "in-app linking is not implemented yet; run `cargo run -p blip-core --example link`"
+                        .to_string(),
+                ));
+            }
+            Command::ShutDown => break,
+            _ => {}
         }
     }
 }

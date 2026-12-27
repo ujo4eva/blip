@@ -75,6 +75,22 @@ impl Composer {
             self.staged.insert(thread.clone(), path);
         }
     }
+
+    /// Put a failed send's text and/or staged file back only into slots the user
+    /// has left empty, so an async send failure never clobbers a newer draft.
+    pub fn restore_if_empty(&mut self, thread: &Thread, outgoing: OutgoingDraft) {
+        if !outgoing.body.is_empty()
+            && self
+                .drafts
+                .get(thread)
+                .is_none_or(|existing| existing.trim().is_empty())
+        {
+            self.drafts.insert(thread.clone(), outgoing.body);
+        }
+        if let Some(path) = outgoing.staged {
+            self.staged.entry(thread.clone()).or_insert(path);
+        }
+    }
 }
 
 /// Whether unmodified Enter should send. Shift+Enter is a newline, and Enter
@@ -165,5 +181,28 @@ mod tests {
         assert!(enter_sends(false, false, true));
         assert!(!enter_sends(true, true, true), "shift+enter is a newline");
         assert!(!enter_sends(false, false, false));
+    }
+
+    #[test]
+    fn restore_if_empty_recovers_failed_sends_without_clobbering_new_drafts() {
+        let mut composer = Composer::default();
+        let ada = contact("ada");
+        let failed = OutgoingDraft {
+            body: "important message".into(),
+            staged: Some(PathBuf::from("/tmp/failed.png")),
+        };
+
+        // Empty composer gets both body and staged file back.
+        composer.restore_if_empty(&ada, failed.clone());
+        assert_eq!(composer.draft_mut(&ada), "important message");
+        assert_eq!(composer.staged(&ada), Some(Path::new("/tmp/failed.png")));
+
+        // If the user already typed a new draft or staged another file, keep theirs.
+        composer.draft_mut(&ada).clear();
+        composer.draft_mut(&ada).push_str("typing something new");
+        composer.stage(&ada, PathBuf::from("/tmp/new.pdf"));
+        composer.restore_if_empty(&ada, failed);
+        assert_eq!(composer.draft_mut(&ada), "typing something new");
+        assert_eq!(composer.staged(&ada), Some(Path::new("/tmp/new.pdf")));
     }
 }

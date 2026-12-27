@@ -67,7 +67,7 @@ pub fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn attachment_from_pointer(pointer: &AttachmentPointer) -> Attachment {
+pub(crate) fn attachment_from_pointer(pointer: &AttachmentPointer) -> Attachment {
     Attachment {
         content_type: pointer.content_type.clone().unwrap_or_default(),
         file_name: pointer.file_name.clone(),

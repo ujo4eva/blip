@@ -391,3 +391,31 @@ fn data_dir_resolves_per_platform_and_returns_error_when_unset() {
     );
     assert!(data_dir_for(DataDirPlatform::Windows, None, None, None, None).is_err());
 }
+
+#[test]
+fn fallback_sent_message_preserves_body_attachment_and_sent_status() {
+    use blip_core::core::fallback_sent_message;
+    use blip_core::model::Attachment;
+
+    let thread = Thread::Contact(PEER_ACI.into());
+    let att = Attachment {
+        content_type: "image/png".into(),
+        file_name: Some("photo.png".into()),
+        size: Some(42),
+        width: None,
+        height: None,
+        caption: Some("hi".into()),
+        digest: Some("ab".repeat(32)),
+        local_path: Some("/cache/ab".into()),
+        flags: 0,
+    };
+
+    let msg = fallback_sent_message(&thread, 1_700_000_000_123, "hi".into(), Some(att.clone()));
+    assert_eq!(msg.thread, thread);
+    assert_eq!(msg.id, 1_700_000_000_123);
+    assert_eq!(msg.sent_at, 1_700_000_000_123);
+    assert!(msg.outgoing);
+    assert_eq!(msg.status, Some(MessageStatus::Sent));
+    assert_eq!(msg.body, "hi");
+    assert_eq!(msg.attachments, vec![att]);
+}

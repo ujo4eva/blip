@@ -398,6 +398,7 @@ fn compact_status<'a>(status: &'a str, palette: &Palette) -> (Color32, &'a str) 
     if status.starts_with("error")
         || status.starts_with("link failed")
         || status.starts_with("core failed")
+        || status.starts_with("session:")
     {
         (palette.danger, "Error")
     } else if status == "synced" || status.starts_with("linked") {
@@ -406,6 +407,8 @@ fn compact_status<'a>(status: &'a str, palette: &Palette) -> (Color32, &'a str) 
         (palette.accent, "Demo")
     } else if status.starts_with("sending") {
         (palette.warning, "Sending")
+    } else if status.starts_with("reconnecting") {
+        (palette.warning, "Reconnecting")
     } else if status.starts_with("connecting") {
         (palette.warning, "Syncing")
     } else {

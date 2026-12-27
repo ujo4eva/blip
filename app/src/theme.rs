@@ -438,6 +438,17 @@ impl ThemeState {
         state
     }
 
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self {
+            mode: ThemeMode::Dark,
+            palette: Palette::dark(),
+            omarchy_active: false,
+            omarchy_mtime: None,
+            last_check: Instant::now(),
+        }
+    }
+
     /// Cycle through `Auto -> Dark -> Light -> Auto` and apply immediately.
     pub fn cycle(&mut self, ctx: &egui::Context) {
         self.mode = self.mode.cycle();

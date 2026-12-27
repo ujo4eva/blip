@@ -9,6 +9,8 @@ pub enum Event {
         aci: String,
         phone: String,
     },
+    /// No registered session exists in the local store yet.
+    Unlinked(String),
     LinkFailed(String),
     /// Chat list snapshot (bootstrap + contact sync).
     Chats(Vec<Chat>),
@@ -30,8 +32,25 @@ pub enum Event {
         remove: bool,
         outgoing: bool,
     },
+    /// A reaction send/remove failed, keyed so the UI can clear any in-flight
+    /// guard and report the error.
+    ReactionFailed {
+        thread: Thread,
+        target_message_id: u64,
+        error: String,
+    },
     /// Initial sync of the queue drained; safe to send now.
     Synced,
+    /// Receive stream dropped or failed to connect; core is retrying.
+    Reconnecting(String),
+    /// A text or attachment send failed; carries the original payload so the UI
+    /// can restore the draft if the user has not started typing a new one.
+    SendFailed {
+        thread: Thread,
+        body: String,
+        path: Option<PathBuf>,
+        error: String,
+    },
     /// The bytes of a requested attachment are on disk.
     AttachmentReady {
         thread: Thread,
