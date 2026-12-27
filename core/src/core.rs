@@ -1,11 +1,15 @@
 use std::{
+    cell::RefCell,
+    collections::HashSet,
     env, fmt, fs,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::mpsc,
     time::Duration,
 };
 
 use presage::libsignal_service::content::{ContentBody, GroupContextV2, ReceiptMessage};
+use presage::libsignal_service::protocol::Aci;
 use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
@@ -21,9 +25,9 @@ use crate::model::{Chat, Message, Thread};
 use crate::reactions::reaction_from_content;
 use crate::receipts::receipt_statuses;
 use crate::store::{
-    chat_list_from_store, content_has_group_context, display_name, from_thread, group_revision,
-    last_inbound_message_id, profile_display_name, sent_message, short_aci, stored_contents,
-    uncached_profile_targets,
+    chat_list_from_store, content_has_group_context, display_name, filter_unattempted_targets,
+    from_thread, group_revision, last_inbound_message_id, profile_display_name, sent_message,
+    short_aci, stored_contents, uncached_profile_targets,
 };
 use crate::stream::run_stream_loop;
 
@@ -438,7 +442,8 @@ pub struct SignalCore {
 }
 
 impl SignalCore {
-    /// Spawn the core thread. Blocks until the session is loaded (or fails).
+    /// Spawn the core thread asynchronously; session load results arrive as
+    /// [`Event`]s (`Linked` or an error).
     pub fn spawn() -> Result<Self, String> {
         let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -514,14 +519,16 @@ async fn async_main(
 
     let local = tokio::task::LocalSet::new();
     // Hydrate Signal profile names for Signal Connections and group members
-    // not saved in the address book. Cached permanently in SQLite once fetched.
-    let hydrate_manager = session.manager.clone();
-    let hydrate_aci = session.our_aci.clone();
-    let hydrate_events = event_tx.clone();
-    let hydrate_task = local.spawn_local(async move {
-        hydrate_profiles(hydrate_manager, hydrate_aci, hydrate_events).await;
-    });
+    // not saved in the address book, both at startup and whenever new contacts
+    // or group updates arrive live. Cached permanently in SQLite once fetched.
+    let hydrator = ProfileHydrator::new(
+        session.manager.clone(),
+        session.our_aci.clone(),
+        event_tx.clone(),
+    );
+    hydrator.trigger(&local);
 
+    let stream_hydrator = hydrator.clone();
     let command_task = local.spawn_local(async move {
         let store = stream_manager.store().clone();
         run_stream_loop(
@@ -541,6 +548,7 @@ async fn async_main(
                 let our_aci = our_aci.clone();
                 let data_dir = stream_data_dir.clone();
                 let event_tx = stream_events.clone();
+                let hydrator = stream_hydrator.clone();
                 async move {
                     match received {
                         Received::QueueEmpty => {
@@ -549,6 +557,7 @@ async fn async_main(
                         Received::Contacts => {
                             let chats = chat_list_from_store(&store, &our_aci).await;
                             let _ = event_tx.send(Event::Chats(chats));
+                            hydrator.trigger_current();
                         }
                         Received::Content(ref content) => {
                             // presage upserts groups before yielding content, so
@@ -557,6 +566,7 @@ async fn async_main(
                             if content_has_group_context(content) {
                                 let chats = chat_list_from_store(&store, &our_aci).await;
                                 let _ = event_tx.send(Event::Chats(chats));
+                                hydrator.trigger_current();
                             }
                             for event in normalize(content, &our_aci, &store, &data_dir).await {
                                 let _ = event_tx.send(event);
@@ -674,32 +684,112 @@ async fn async_main(
         .await;
 
     command_task.abort();
-    hydrate_task.abort();
+    hydrator.abort();
 }
 
-/// Fetch and cache Signal profiles for contacts and group members that have a
-/// `ProfileKey` but no saved contact name or cached profile yet, then refresh
-/// `Event::Chats` if any profile yielded a display name.
-async fn hydrate_profiles(
-    mut manager: Manager<SqliteStore, Registered>,
+struct ProfileHydratorState {
+    attempted: HashSet<(Aci, [u8; 32])>,
+    running: bool,
+    pending: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Coalesced, deduplicated background Signal profile hydrator living on the
+/// core thread's [`tokio::task::LocalSet`].
+#[derive(Clone)]
+struct ProfileHydrator {
+    manager: Manager<SqliteStore, Registered>,
     our_aci: String,
     event_tx: mpsc::Sender<Event>,
-) {
-    let targets = uncached_profile_targets(manager.store(), &our_aci).await;
-    if targets.is_empty() {
-        return;
-    }
-    let mut resolved_any = false;
-    for (aci, key) in targets {
-        if let Ok(profile) = manager.retrieve_profile_by_uuid(aci, key).await {
-            if profile_display_name(&profile).is_some() {
-                resolved_any = true;
-            }
+    state: Rc<RefCell<ProfileHydratorState>>,
+}
+
+impl ProfileHydrator {
+    fn new(
+        manager: Manager<SqliteStore, Registered>,
+        our_aci: String,
+        event_tx: mpsc::Sender<Event>,
+    ) -> Self {
+        Self {
+            manager,
+            our_aci,
+            event_tx,
+            state: Rc::new(RefCell::new(ProfileHydratorState {
+                attempted: HashSet::new(),
+                running: false,
+                pending: false,
+                task: None,
+            })),
         }
     }
-    if resolved_any {
-        let chats = chat_list_from_store(manager.store(), &our_aci).await;
-        let _ = event_tx.send(Event::Chats(chats));
+
+    /// Schedule a hydration pass on `local` (used before `local.run_until`).
+    fn trigger(&self, local: &tokio::task::LocalSet) {
+        let mut state = self.state.borrow_mut();
+        if state.running {
+            state.pending = true;
+            return;
+        }
+        state.running = true;
+        let this = self.clone();
+        state.task = Some(local.spawn_local(async move {
+            this.run().await;
+        }));
+    }
+
+    /// Schedule a hydration pass on the currently active `LocalSet`.
+    fn trigger_current(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.running {
+            state.pending = true;
+            return;
+        }
+        state.running = true;
+        let this = self.clone();
+        state.task = Some(tokio::task::spawn_local(async move {
+            this.run().await;
+        }));
+    }
+
+    fn abort(&self) {
+        if let Some(task) = self.state.borrow_mut().task.take() {
+            task.abort();
+        }
+    }
+
+    async fn run(self) {
+        let mut manager = self.manager.clone();
+        loop {
+            let uncached = uncached_profile_targets(manager.store(), &self.our_aci).await;
+            let targets = {
+                let mut state = self.state.borrow_mut();
+                filter_unattempted_targets(uncached, &mut state.attempted)
+            };
+
+            if !targets.is_empty() {
+                let mut resolved_any = false;
+                for (aci, key) in targets {
+                    if let Ok(profile) = manager.retrieve_profile_by_uuid(aci, key).await {
+                        if profile_display_name(&profile).is_some() {
+                            resolved_any = true;
+                        }
+                    }
+                }
+                if resolved_any {
+                    let chats = chat_list_from_store(manager.store(), &self.our_aci).await;
+                    let _ = self.event_tx.send(Event::Chats(chats));
+                }
+            }
+
+            let mut state = self.state.borrow_mut();
+            if state.pending {
+                state.pending = false;
+            } else {
+                state.running = false;
+                state.task = None;
+                break;
+            }
+        }
     }
 }
 

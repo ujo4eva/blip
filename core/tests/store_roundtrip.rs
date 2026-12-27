@@ -9,7 +9,7 @@ mod common;
 
 use std::ops::Bound;
 
-use blip_core::model::Thread;
+use blip_core::model::{MessageStatus, Thread};
 use blip_core::{message_from_content, sent_message, stored_contents};
 use presage::store::{ContentExt, ContentsStore};
 
@@ -180,6 +180,7 @@ async fn outgoing_1on1_data_message_replays_into_contact_thread() {
     let replayed = message_from_content(&peer_contents[0], OUR_ACI, None).expect("normalizes");
     assert_eq!(replayed.thread, Thread::Contact(PEER_ACI.into()));
     assert!(replayed.outgoing);
+    assert_eq!(replayed.status, Some(MessageStatus::Sent));
     assert_eq!(replayed.body, "sent to peer");
 
     let self_contents = stored_contents(store, &Thread::NoteToSelf, OUR_ACI)

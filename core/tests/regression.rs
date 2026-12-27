@@ -9,7 +9,7 @@ mod common;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use blip_core::messages::message_from_content;
-use blip_core::model::Thread;
+use blip_core::model::{MessageStatus, Thread};
 use blip_core::run_stream_loop;
 use blip_core::{from_thread, to_thread, CORE_STACK_SIZE};
 
@@ -81,6 +81,7 @@ fn message_from_content_inbound_is_not_outgoing() {
     assert_eq!(message.sender_name.as_deref(), Some("Peer"));
     assert_eq!(message.sent_at, 1_700_000_000_000);
     assert_eq!(message.id, message.sent_at);
+    assert_eq!(message.status, None, "inbound messages carry no status");
 }
 
 /// Bug: messages sent from *our* primary device arrive as a
@@ -95,6 +96,11 @@ fn message_from_content_self_sync_is_outgoing_note_to_self() {
     assert_eq!(message.thread, Thread::NoteToSelf);
     assert_eq!(message.body, "sent from phone");
     assert_eq!(message.sender_name, None);
+    assert_eq!(
+        message.status,
+        Some(MessageStatus::Sent),
+        "replayed outgoing messages preserve Sent status across restarts"
+    );
     assert_eq!(message.sent_at, 1_700_000_000_001);
 }
 
