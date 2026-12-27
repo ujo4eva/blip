@@ -66,14 +66,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Enforces ADR 0001: the UI must never see a presage or libsignal type.
-      # The rule is currently documentation-only; this makes it enforced.
       - name: Architecture boundary (ADR 0001)
         run: |
-          if grep -rn presage app/ ; then
-            echo "::error::app/ must not reference presage — that belongs in core/ (ADR 0001)"
+          if grep -rnE 'presage|libsignal' app/ ; then
+            echo "::error::app/ must not reference presage or libsignal — that belongs in core/ (ADR 0001)"
             exit 1
           fi
-          echo "ok: no presage types in app/"
+          echo "ok: no presage or libsignal types in app/"
 
       - name: Build
         run: cargo build --workspace --locked
