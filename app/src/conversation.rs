@@ -15,7 +15,7 @@ use crate::attachment_view::{
     ThumbnailState, Thumbnails, BUBBLE_IMAGE_EDGE,
 };
 use crate::bookkeeping::{participant_label, transcript_indices, ChatEntry};
-use crate::composer::enter_sends;
+use crate::composer::{composer_enter_action, ComposerEnter};
 use crate::icons::{icon_button, mime_icon, paint_icon, Icon};
 use crate::reaction_view::{display_emoji, group_reactions, pill_label, QUICK_REACTIONS};
 use crate::theme::{bold_text, mix, Palette};
@@ -77,6 +77,7 @@ pub fn show(
     chat: &ChatEntry,
     draft: &mut String,
     staged: Option<&Path>,
+    staged_size: Option<u64>,
     picker_open_dialog: bool,
     thumbnails: &mut Thumbnails,
     downloading: &HashSet<(Thread, u64, String)>,
@@ -96,7 +97,7 @@ pub fn show(
             show_header(ui, chat, show_group_info, palette, &mut actions);
         });
 
-    // 2. Pill composer pinned at bottom (grows automatically for multiline or staged files).
+    // 2. Pill composer pinned at bottom (bounded height with internal scroll).
     egui::TopBottomPanel::bottom("conversation_composer")
         .frame(egui::Frame::new().fill(palette.chat))
         .show_separator_line(false)
@@ -106,6 +107,7 @@ pub fn show(
                 &chat.thread,
                 draft,
                 staged,
+                staged_size,
                 picker_open_dialog,
                 block_submit,
                 thumbnails,
@@ -240,24 +242,37 @@ fn show_header(
                     palette,
                 );
 
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(bold_text(&chat.title, 15.5, palette.text));
-                    let subtitle = if let Some(group) = &chat.group {
-                        count_label(group.members.len(), "member", "members")
-                    } else if matches!(chat.thread, Thread::NoteToSelf) {
-                        "Notes to yourself".to_string()
-                    } else if chat.is_group {
-                        "Group chat".to_string()
-                    } else {
-                        "Signal".to_string()
-                    };
-                    ui.label(
-                        egui::RichText::new(subtitle)
-                            .size(12.0)
-                            .color(palette.secondary),
-                    );
-                });
+                // Reserve width for the Info button so long group names truncate
+                // cleanly instead of pushing the button off the right edge.
+                let info_w = if chat.group.is_some() { 40.0 } else { 0.0 };
+                let title_w = (ui.available_width() - info_w).max(60.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(title_w, 38.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(bold_text(&chat.title, 15.5, palette.text)).truncate(),
+                        );
+                        let subtitle = if let Some(group) = &chat.group {
+                            count_label(group.members.len(), "member", "members")
+                        } else if matches!(chat.thread, Thread::NoteToSelf) {
+                            "Notes to yourself".to_string()
+                        } else if chat.is_group {
+                            "Group chat".to_string()
+                        } else {
+                            "Signal".to_string()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(subtitle)
+                                    .size(12.0)
+                                    .color(palette.secondary),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
 
                 if chat.group.is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -842,6 +857,7 @@ fn show_composer(
     thread: &Thread,
     draft: &mut String,
     staged: Option<&Path>,
+    staged_size: Option<u64>,
     picker_open_dialog: bool,
     block_submit: bool,
     thumbnails: &mut Thumbnails,
@@ -854,9 +870,11 @@ fn show_composer(
     let has_body = !draft.trim().is_empty();
     let ready = has_body || staged.is_some();
 
-    // Intercept bare Enter before TextEdit inserts a newline. Shift+Enter must
-    // not be consumed: egui's `Modifiers::NONE` match ignores an extra Shift.
-    // A lightbox swallows Enter so the composer underneath doesn't send.
+    // Intercept bare Enter before TextEdit inserts a newline. Any modifier
+    // (Shift/Ctrl/Alt/Cmd) must not send: egui's `Modifiers::NONE` ignores
+    // extra modifiers. Bare Enter on an empty composer is swallowed so it
+    // doesn't inflate the input pill with blank lines. A lightbox swallows
+    // Enter so the composer underneath cannot send.
     let focused = ui.ctx().memory(|m| m.focused() == Some(composer_id));
     let send_on_enter = focused
         && ui.ctx().input_mut(|i| {
@@ -864,10 +882,16 @@ fn show_composer(
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
                 return false;
             }
-            if !enter_sends(i.modifiers.shift, has_body, staged.is_some()) {
-                return false;
+            let any_mod =
+                i.modifiers.shift || i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command;
+            match composer_enter_action(any_mod, has_body, staged.is_some()) {
+                ComposerEnter::Send => i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                ComposerEnter::Swallow => {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                    false
+                }
+                ComposerEnter::PassThrough => false,
             }
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
         });
 
     egui::Frame::new()
@@ -887,10 +911,7 @@ fn show_composer(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                let size_str = std::fs::metadata(path)
-                    .ok()
-                    .map(|m| format_size(m.len()))
-                    .unwrap_or_default();
+                let size_str = staged_size.map(format_size).unwrap_or_default();
                 let ct = content_type_for(path);
 
                 egui::Frame::new()
@@ -995,21 +1016,29 @@ fn show_composer(
                             actions.push(ConversationAction::OpenPicker);
                         }
 
-                        // Multiline frameless input.
+                        // Multiline frameless input with bounded height so long
+                        // drafts scroll inside the pill instead of swallowing
+                        // the transcript.
                         let hint = if staged.is_some() {
                             "Add a caption…"
                         } else {
                             "Type a message"
                         };
                         let edit_w = (ui.available_width() - 40.0).max(80.0);
-                        let response = ui.add(
-                            egui::TextEdit::multiline(draft)
-                                .id(composer_id)
-                                .frame(false)
-                                .desired_rows(1)
-                                .desired_width(edit_w)
-                                .hint_text(egui::RichText::new(hint).color(palette.dim)),
-                        );
+                        let response = egui::ScrollArea::vertical()
+                            .id_salt(("composer_scroll", thread))
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(draft)
+                                        .id(composer_id)
+                                        .frame(false)
+                                        .desired_rows(1)
+                                        .desired_width(edit_w)
+                                        .hint_text(egui::RichText::new(hint).color(palette.dim)),
+                                )
+                            })
+                            .inner;
 
                         // Accent circular Send button.
                         let (send_rect, send_resp) = ui.allocate_exact_size(
@@ -1068,6 +1097,18 @@ fn show_composer(
                 );
             });
         });
+}
+
+/// Fit `tex_size` inside `body_size` preserving aspect ratio without square-
+/// cropping wide landscape photos and without upscaling beyond `max_scale`.
+pub fn lightbox_display_size(tex_size: Vec2, body_size: Vec2, max_scale: f32) -> Option<Vec2> {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || body_size.x <= 0.0 || body_size.y <= 0.0 {
+        return None;
+    }
+    let scale = (body_size.x / tex_size.x)
+        .min(body_size.y / tex_size.y)
+        .min(max_scale);
+    Some(tex_size * scale)
 }
 
 /// Full-window dark scrim overlay for viewing an inline photo at full size.
@@ -1134,40 +1175,48 @@ pub fn show_lightbox(
                     });
             });
 
-            // Centered image preview.
+            // Centered image preview: prefer crisp high-res decode (up to
+            // LIGHTBOX_EDGE), falling back briefly to the thumbnail while it
+            // loads so opening feels instant.
             let body_rect = egui::Rect::from_min_max(
                 egui::pos2(screen.left() + 40.0, screen.top() + 72.0),
                 egui::pos2(screen.right() - 40.0, screen.bottom() - 32.0),
             );
+            let preview = match thumbnails.get_lightbox(ctx, &item.path) {
+                ThumbnailState::Ready(tex) => Some((tex.id(), tex.size_vec2(), 1.0_f32)),
+                ThumbnailState::Decoding => match thumbnails.get(ctx, &item.path) {
+                    ThumbnailState::Ready(tex) => Some((tex.id(), tex.size_vec2(), 2.0_f32)),
+                    _ => None,
+                },
+                ThumbnailState::Failed => None,
+            };
+            let lightbox_failed = matches!(
+                thumbnails.get_lightbox(ctx, &item.path),
+                ThumbnailState::Failed
+            );
+
             ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
-                ui.centered_and_justified(|ui| match thumbnails.get(ctx, &item.path) {
-                    ThumbnailState::Ready(tex) => {
-                        let tex_size = tex.size_vec2();
-                        if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+                ui.centered_and_justified(|ui| {
+                    if let Some((tex_id, tex_size, max_scale)) = preview {
+                        let Some(display_size) =
+                            lightbox_display_size(tex_size, body_rect.size(), max_scale)
+                        else {
                             ui.label(
                                 egui::RichText::new("Unable to preview image")
                                     .color(Color32::WHITE),
                             );
                             return;
-                        }
-                        let max_edge = body_rect.width().min(body_rect.height()).max(120.0);
-                        let scale = (body_rect.width() / tex_size.x)
-                            .min(body_rect.height() / tex_size.y)
-                            .min(max_edge / tex_size.x.max(tex_size.y))
-                            .min(2.0);
-                        let display_size = tex_size * scale;
+                        };
                         ui.add(
-                            egui::Image::new((tex.id(), display_size))
+                            egui::Image::new((tex_id, display_size))
                                 .corner_radius(CornerRadius::same(10)),
                         );
-                    }
-                    ThumbnailState::Decoding => {
-                        ui.spinner();
-                    }
-                    ThumbnailState::Failed => {
+                    } else if lightbox_failed {
                         ui.label(
                             egui::RichText::new("Unable to preview image").color(Color32::WHITE),
                         );
+                    } else {
+                        ui.spinner();
                     }
                 });
             });
@@ -1242,5 +1291,26 @@ mod tests {
         let early = sample_msg(false, Some("ada"), 500);
         let messages = vec![late, early];
         assert_eq!(transcript_indices(&messages), vec![1, 0]);
+    }
+
+    #[test]
+    fn lightbox_display_size_uses_full_landscape_width_and_avoids_upscaling() {
+        let body = Vec2::new(1000.0, 616.0);
+        // 16:9 landscape photo uses the full 1000px width instead of being
+        // clamped to the 616px height.
+        let landscape = lightbox_display_size(Vec2::new(1920.0, 1080.0), body, 1.0).unwrap();
+        assert!((landscape.x - 1000.0).abs() < 0.5);
+        assert!((landscape.y - 562.5).abs() < 0.5);
+
+        // Portrait photo fits height.
+        let portrait = lightbox_display_size(Vec2::new(1080.0, 1920.0), body, 1.0).unwrap();
+        assert!((portrait.y - 616.0).abs() < 0.5);
+        assert!((portrait.x - 346.5).abs() < 0.5);
+
+        // Small image does not upscale past 1.0x when crisp texture is ready.
+        let small = lightbox_display_size(Vec2::new(200.0, 100.0), body, 1.0).unwrap();
+        assert_eq!(small, Vec2::new(200.0, 100.0));
+
+        assert_eq!(lightbox_display_size(Vec2::ZERO, body, 1.0), None);
     }
 }

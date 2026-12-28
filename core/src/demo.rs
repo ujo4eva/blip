@@ -1,4 +1,7 @@
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
     Attachment, Chat, GroupInfo, GroupMember, Message, MessageStatus, Reaction, Thread,
@@ -8,17 +11,57 @@ use crate::model::{
 /// `--demo` renders an inline image with no linked account and no network.
 pub const SAMPLE_PHOTO_PNG: &[u8] = include_bytes!("../assets/demo-photo.png");
 
-/// Write [`SAMPLE_PHOTO_PNG`] to a temp file once and return its path, so a
-/// demo attachment can point at real bytes the way a downloaded one does.
-/// `None` if the temp dir is unwritable; the bubble then shows a file tile.
+/// Write [`SAMPLE_PHOTO_PNG`] once into a fresh, owner-only per-process temp
+/// directory (never a shared predictable path under `/tmp`) and return its
+/// path, so a demo attachment points at real bytes the way a downloaded one
+/// does. `None` if the temp dir is unwritable; the bubble then shows a tile.
 pub fn sample_photo_path() -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join("blip-demo");
-    let path = dir.join("sunset.png");
-    if !path.is_file() {
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::write(&path, SAMPLE_PHOTO_PNG).ok()?;
+    static SAMPLE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SAMPLE_PATH.get_or_init(create_private_demo_photo).clone()
+}
+
+fn create_private_demo_photo() -> Option<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    let mut dir_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
     }
-    Some(path)
+
+    for attempt in 0..32u64 {
+        let dir = base.join(format!("blip-demo-{pid}-{nonce:x}-{attempt}"));
+        match dir_builder.create(&dir) {
+            Ok(()) => {
+                let path = dir.join("sunset.png");
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let Ok(mut file) = opts.open(&path) else {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return None;
+                };
+                if file.write_all(SAMPLE_PHOTO_PNG).is_err() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return None;
+                }
+                return Some(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// A demo photo, already "downloaded": it renders inline.
@@ -288,6 +331,34 @@ mod tests {
                     assert_eq!(message.sender_aci.as_deref(), Some(aci.as_str()));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sample_photo_uses_private_non_predictable_temp_path() {
+        let path = sample_photo_path().expect("demo photo path");
+        assert_ne!(
+            path,
+            std::env::temp_dir().join("blip-demo").join("sunset.png")
+        );
+        assert_eq!(std::fs::read(&path).expect("read png"), SAMPLE_PHOTO_PNG);
+        assert_eq!(
+            sample_photo_path().as_ref(),
+            Some(&path),
+            "reused per process"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
         }
     }
 }

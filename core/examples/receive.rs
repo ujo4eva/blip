@@ -1,6 +1,7 @@
-use std::{env, fs, path::PathBuf};
+use std::env;
 
 use anyhow::{anyhow, Context, Result};
+use blip_core::core::{data_dir, ensure_private_dir, restrict_private_file};
 use futures::{pin_mut, StreamExt};
 use presage::libsignal_service::content::ContentBody;
 use presage::model::identity::OnNewIdentity;
@@ -8,15 +9,10 @@ use presage::model::messages::Received;
 use presage::Manager;
 use presage_store_sqlite::SqliteStore;
 
-fn data_dir() -> PathBuf {
-    let home = env::var("HOME").expect("HOME not set");
-    PathBuf::from(home).join(".local/share/blip")
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    let dir = data_dir();
-    fs::create_dir_all(&dir).context("failed to create data dir")?;
+    let dir = data_dir().map_err(|e| anyhow!(e))?;
+    ensure_private_dir(&dir).context("failed to create data dir")?;
     let db = dir.join("store.db3");
     let db_arg = db.to_string_lossy().into_owned();
     let passphrase = env::var("BLIP_PASSPHRASE").ok();
@@ -25,6 +21,9 @@ async fn main() -> Result<()> {
         SqliteStore::open_with_passphrase(&db_arg, passphrase.as_deref(), OnNewIdentity::Trust)
             .await
             .context("failed to open store")?;
+    if db.exists() {
+        let _ = restrict_private_file(&db);
+    }
     let mut manager = Manager::load_registered(store)
         .await
         .map_err(|e| anyhow!("not linked yet - run the link example first: {e:?}"))?;

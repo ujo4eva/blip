@@ -18,9 +18,9 @@ use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::proto::data_message::Reaction as ProtoReaction;
 use presage::store::{ContentExt, ContentsStore};
 
-use crate::messages::{content_attachments, content_body, content_thread};
+use crate::messages::content_thread;
 use crate::model::Thread;
-use crate::store::stored_contents;
+use crate::store::{is_renderable_message_content, stored_contents};
 
 /// One reaction add, replacement, or removal extracted from a `Content`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,10 +154,7 @@ pub async fn find_target_author<S: ContentsStore>(
     let content = contents
         .iter()
         .find(|content| {
-            content.timestamp() == target_message_id
-                && content_reaction(content).is_none()
-                && (content_body(content).is_some_and(|b| !b.is_empty())
-                    || !content_attachments(content).is_empty())
+            content.timestamp() == target_message_id && is_renderable_message_content(content)
         })
         .ok_or(ReactionError::TargetNotFound)?;
     match content.metadata.sender {

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::mpsc,
 };
 
 use blip_core::attachments::{content_type_for, MAX_ATTACHMENT_BYTES};
@@ -27,13 +27,14 @@ use attachment_view::Thumbnails;
 use bookkeeping::{
     apply_reaction, incoming_since_last_outgoing, next_message_id, push_message,
     set_attachment_path, set_status, should_bump_unread, unread_message_id, upsert_chat, ChatEntry,
-    ChatFilter,
+    ChatFilter, PendingUpdates,
 };
-use composer::Composer;
+use composer::{Composer, OutgoingDraft};
 use conversation::{ConversationAction, LightboxImage};
+use icons::{icon_button, Icon};
 use shortcuts::{escape_target, search_owns_escape, EscapeTarget};
 use sidebar::{search_id, SidebarAction};
-use theme::ThemeState;
+use theme::{mix, ThemeState};
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
@@ -74,17 +75,33 @@ struct BlipApp {
     chats: Vec<ChatEntry>,
     selected: Option<usize>,
     composer: Composer,
+    /// Connection lifecycle status displayed in the sidebar pill.
     status: String,
+    /// Dismissible transient error banner (separate from connection status so
+    /// recoverable errors never lock the connection indicator red).
+    last_error: Option<String>,
+    /// Count + display name of in-flight attachment uploads so mirrored text
+    /// sends from another device do not clear upload progress prematurely.
+    in_flight_attachments: usize,
+    sending_attachment_label: Option<String>,
     /// Events received from the core thread since the last frame.
-    inbox: Arc<Mutex<mpsc::Receiver<Event>>>,
+    inbox: mpsc::Receiver<Event>,
     /// Newest inbound message per thread we have already acknowledged, so we
     /// send one read receipt per new message and not one per frame.
     last_read: HashMap<Thread, u64>,
+    /// Whether the OS window currently has focus; read receipts wait until
+    /// focused so background messages are not falsely marked read.
+    window_focused: bool,
     /// The open file dialog's answer, if one is open (it runs off-thread).
     picker: Option<PendingPicker>,
     /// Downloads requested and not yet answered, so the button shows progress
     /// and cannot be clicked twice.
     downloading: HashSet<(Thread, u64, String)>,
+    /// Reactions currently in flight per `(thread, target_message_id)` so a
+    /// rapid double-click cannot queue conflicting add/remove commands.
+    reacting_in_flight: HashSet<(Thread, u64)>,
+    /// Receipts and reactions that arrived ahead of their target message echo.
+    pending_updates: PendingUpdates,
     /// Decoded images, keyed by file path.
     thumbnails: Thumbnails,
     /// Message whose compact quick-react bar is currently open.
@@ -98,7 +115,7 @@ struct BlipApp {
     /// Sidebar filter chip selection.
     filter: ChatFilter,
     /// True after initial bootstrap sync finishes; only messages arriving
-    /// afterwards bump unread badges.
+    /// afterwards bump unread badges and trigger read receipts.
     synced: bool,
     /// Full-size image currently shown in the lightbox overlay.
     lightbox: Option<LightboxImage>,
@@ -140,10 +157,16 @@ impl BlipApp {
                 selected: default_selected,
                 composer: Composer::default(),
                 status: "demo mode".into(),
-                inbox: Arc::new(Mutex::new(rx)),
+                last_error: None,
+                in_flight_attachments: 0,
+                sending_attachment_label: None,
+                inbox: rx,
                 last_read: HashMap::new(),
+                window_focused: true,
                 picker: None,
                 downloading: HashSet::new(),
+                reacting_in_flight: HashSet::new(),
+                pending_updates: PendingUpdates::default(),
                 thumbnails: Thumbnails::default(),
                 reacting_to: None,
                 show_group_info: false,
@@ -156,17 +179,22 @@ impl BlipApp {
         }
 
         let (tx, rx) = mpsc::channel::<Event>();
-        let inbox = Arc::new(Mutex::new(rx));
         let mut app = Self {
             backend: Backend::Unlinked,
             chats: Vec::new(),
             selected: None,
             composer: Composer::default(),
             status: "not linked".into(),
-            inbox: inbox.clone(),
+            last_error: None,
+            in_flight_attachments: 0,
+            sending_attachment_label: None,
+            inbox: rx,
             last_read: HashMap::new(),
+            window_focused: true,
             picker: None,
             downloading: HashSet::new(),
+            reacting_in_flight: HashSet::new(),
+            pending_updates: PendingUpdates::default(),
             thumbnails: Thumbnails::default(),
             reacting_to: None,
             show_group_info: false,
@@ -208,12 +236,28 @@ impl BlipApp {
 
     /// Drain all pending core events into local state.
     fn pump_events(&mut self) {
-        let events: Vec<Event> = {
-            let rx = self.inbox.lock().expect("inbox poisoned");
-            rx.try_iter().collect()
-        };
+        let events: Vec<Event> = self.inbox.try_iter().collect();
         for event in events {
             self.handle_event(event);
+        }
+    }
+
+    /// Status string shown in the sidebar header pill (reflects active
+    /// attachment uploads without overwriting the underlying connection state).
+    fn sidebar_status(&self) -> String {
+        if self.in_flight_attachments > 0 {
+            if let Some(name) = &self.sending_attachment_label {
+                return format!("sending {name}…");
+            }
+            return "sending attachment…".into();
+        }
+        self.status.clone()
+    }
+
+    fn finish_attachment_send(&mut self) {
+        self.in_flight_attachments = self.in_flight_attachments.saturating_sub(1);
+        if self.in_flight_attachments == 0 {
+            self.sending_attachment_label = None;
         }
     }
 
@@ -223,6 +267,17 @@ impl BlipApp {
                 self.status = format!("linked as {phone}");
                 let _ = aci;
             }
+            Event::Unlinked(reason) => {
+                if let Backend::Live { commands } = &self.backend {
+                    let _ = commands.send(Command::ShutDown);
+                }
+                self.backend = Backend::Unlinked;
+                self.synced = false;
+                self.status = reason;
+                self.last_error = None;
+                self.in_flight_attachments = 0;
+                self.sending_attachment_label = None;
+            }
             Event::Chats(chats) => {
                 for chat in chats {
                     upsert_chat(&mut self.chats, chat);
@@ -230,16 +285,25 @@ impl BlipApp {
             }
             Event::Message(message) => {
                 let thread = message.thread.clone();
+                let message_id = message.id;
                 let outgoing = message.outgoing;
-                if outgoing && self.status.starts_with("sending ") {
-                    self.status = "synced".into();
+                let has_attachments = !message.attachments.is_empty();
+                if outgoing && has_attachments {
+                    self.finish_attachment_send();
                 }
                 let (idx, inserted) = push_message(&mut self.chats, message);
-                // A new message in the open chat is read by definition; live
-                // inbound messages for other chats increment their unread badge.
+                if inserted {
+                    self.pending_updates
+                        .drain_for_message(&mut self.chats, &thread, message_id);
+                }
+                // A new message in the open chat is read by definition once
+                // synced and focused; live inbound messages for other chats
+                // increment their unread badge.
                 if self.selected_thread() == Some(&thread) {
                     self.chats[idx].unread_count = 0;
-                    self.mark_read(&thread);
+                    if self.synced && self.window_focused {
+                        self.mark_read(&thread);
+                    }
                 } else if should_bump_unread(
                     self.selected_thread(),
                     &thread,
@@ -255,7 +319,10 @@ impl BlipApp {
                 message_id,
                 status,
             } => {
-                set_status(&mut self.chats, &thread, message_id, status);
+                if !set_status(&mut self.chats, &thread, message_id, status) {
+                    self.pending_updates
+                        .record_status(thread, message_id, status);
+                }
             }
             Event::Reaction {
                 thread,
@@ -266,22 +333,63 @@ impl BlipApp {
                 remove,
                 outgoing,
             } => {
-                apply_reaction(
+                if outgoing {
+                    self.reacting_in_flight
+                        .remove(&(thread.clone(), target_message_id));
+                }
+                let reaction = Reaction {
+                    emoji,
+                    reactor_aci,
+                    reactor_name,
+                    outgoing,
+                };
+                if !apply_reaction(
                     &mut self.chats,
                     &thread,
                     target_message_id,
-                    Reaction {
-                        emoji,
-                        reactor_aci,
-                        reactor_name,
-                        outgoing,
-                    },
+                    reaction.clone(),
                     remove,
-                );
+                ) {
+                    self.pending_updates.record_reaction(
+                        thread,
+                        target_message_id,
+                        reaction,
+                        remove,
+                    );
+                }
+            }
+            Event::ReactionFailed {
+                thread,
+                target_message_id,
+                error,
+            } => {
+                self.reacting_in_flight.remove(&(thread, target_message_id));
+                self.last_error = Some(error);
             }
             Event::Synced => {
                 self.synced = true;
                 self.status = "synced".into();
+                if self.window_focused {
+                    if let Some(thread) = self.selected_thread().cloned() {
+                        self.mark_read(&thread);
+                    }
+                }
+            }
+            Event::Reconnecting(reason) => {
+                self.status = format!("reconnecting: {reason}");
+            }
+            Event::SendFailed {
+                thread,
+                body,
+                path,
+                error,
+            } => {
+                if path.is_some() {
+                    self.finish_attachment_send();
+                }
+                self.composer
+                    .restore_if_empty(&thread, OutgoingDraft { body, staged: path });
+                self.last_error = Some(error);
             }
             Event::AttachmentReady {
                 thread,
@@ -299,10 +407,14 @@ impl BlipApp {
                 error,
             } => {
                 self.downloading.remove(&(thread, message_id, digest));
-                self.status = format!("error: {error}");
+                self.last_error = Some(error);
             }
             Event::Error(e) => {
-                self.status = format!("error: {e}");
+                if e.starts_with("session:") {
+                    self.status = format!("error: {e}");
+                } else {
+                    self.last_error = Some(e);
+                }
             }
             Event::LinkFailed(e) => {
                 self.status = format!("link failed: {e}");
@@ -370,15 +482,19 @@ impl BlipApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    self.status = format!("sending {name}…");
                     let caption = (!outgoing.body.is_empty()).then(|| outgoing.body.clone());
-                    commands
+                    let ok = commands
                         .send(Command::SendAttachment {
                             thread: thread.clone(),
                             path: path.clone(),
                             caption,
                         })
-                        .is_ok()
+                        .is_ok();
+                    if ok {
+                        self.in_flight_attachments += 1;
+                        self.sending_attachment_label = Some(name);
+                    }
+                    ok
                 }
                 None => commands
                     .send(Command::SendText {
@@ -390,7 +506,7 @@ impl BlipApp {
             Backend::Unlinked => false,
         };
         if !sent {
-            self.status = "error: not connected".into();
+            self.last_error = Some("not connected".into());
             self.composer.restore(&thread, outgoing);
         }
     }
@@ -417,7 +533,7 @@ impl BlipApp {
             });
         match spawned {
             Ok(_) => self.picker = Some(PendingPicker { thread, rx }),
-            Err(e) => self.status = format!("error: file dialog: {e}"),
+            Err(e) => self.last_error = Some(format!("file dialog: {e}")),
         }
     }
 
@@ -437,14 +553,19 @@ impl BlipApp {
         };
         let Some(path) = picked else { return };
         match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
-                self.status = format!(
-                    "error: {} is over the 100 MiB attachment limit",
-                    path.display()
-                );
+            Ok(meta) if !meta.is_file() => {
+                self.last_error = Some(format!("{} is not a regular file", path.display()));
             }
-            Ok(_) => self.composer.stage(&pending.thread, path),
-            Err(e) => self.status = format!("error: {}: {e}", path.display()),
+            Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+                self.last_error = Some(format!(
+                    "{} is over the 100 MiB attachment limit",
+                    path.display()
+                ));
+            }
+            Ok(meta) => self
+                .composer
+                .stage_with_size(&pending.thread, path, Some(meta.len())),
+            Err(e) => self.last_error = Some(format!("{}: {e}", path.display())),
         }
     }
 
@@ -466,6 +587,7 @@ impl BlipApp {
             search_owns_escape(focused_is_search, focus_is_empty, search_had_focus);
         let Some(target) = escape_target(
             self.lightbox.is_some(),
+            self.reacting_to.is_some(),
             search_focused,
             self.show_group_info,
         ) else {
@@ -476,7 +598,11 @@ impl BlipApp {
             return;
         }
         match target {
-            EscapeTarget::Lightbox => self.lightbox = None,
+            EscapeTarget::Lightbox => {
+                self.lightbox = None;
+                self.thumbnails.clear_lightbox();
+            }
+            EscapeTarget::QuickReact => self.reacting_to = None,
             EscapeTarget::Search => {
                 self.search.clear();
                 ctx.memory_mut(|m| m.surrender_focus(search_id()));
@@ -522,11 +648,19 @@ impl BlipApp {
                 self.reacting_to = None;
                 match &self.backend {
                     Backend::Live { commands } => {
-                        let _ = commands.send(Command::SendReaction {
-                            thread,
-                            target_message_id,
-                            emoji,
-                        });
+                        let key = (thread.clone(), target_message_id);
+                        if self.reacting_in_flight.insert(key.clone())
+                            && commands
+                                .send(Command::SendReaction {
+                                    thread,
+                                    target_message_id,
+                                    emoji,
+                                })
+                                .is_err()
+                        {
+                            self.reacting_in_flight.remove(&key);
+                            self.last_error = Some("not connected".into());
+                        }
                     }
                     Backend::Demo => {
                         let remove = emoji.is_empty();
@@ -566,7 +700,7 @@ impl BlipApp {
     }
 
     fn mark_read(&mut self, thread: &Thread) {
-        if matches!(thread, Thread::Group(_)) {
+        if !self.synced || !self.window_focused || matches!(thread, Thread::Group(_)) {
             return;
         }
         let last = self.last_read.get(thread).copied();
@@ -578,6 +712,20 @@ impl BlipApp {
             let _ = commands.send(Command::MarkRead {
                 thread: thread.clone(),
             });
+        }
+    }
+
+    fn set_window_focused(&mut self, focused: bool) {
+        let regained = !self.window_focused && focused;
+        self.window_focused = focused;
+        if regained && self.synced {
+            if let Some(idx) = self.selected {
+                if let Some(chat) = self.chats.get_mut(idx) {
+                    chat.unread_count = 0;
+                    let thread = chat.thread.clone();
+                    self.mark_read(&thread);
+                }
+            }
         }
     }
 
@@ -597,8 +745,15 @@ impl BlipApp {
 }
 
 impl eframe::App for BlipApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Backend::Live { commands } = &self.backend {
+            let _ = commands.send(Command::ShutDown);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.theme.poll(ctx);
+        self.set_window_focused(ctx.input(|i| i.focused));
         self.pump_events();
         self.pump_picker();
         self.thumbnails.pump(ctx);
@@ -608,15 +763,18 @@ impl eframe::App for BlipApp {
         match self.backend {
             Backend::Demo | Backend::Live { .. } => {
                 // Left sidebar.
+                let sidebar_status = self.sidebar_status();
+                let block_shortcuts = self.lightbox.is_some();
                 let sidebar_action = sidebar::show(
                     ctx,
                     &self.chats,
                     self.selected,
                     &mut self.search,
                     &mut self.filter,
-                    &self.status,
+                    &sidebar_status,
                     self.theme.mode,
                     self.theme.omarchy_active,
+                    block_shortcuts,
                     &palette,
                 );
                 if let Some(action) = sidebar_action {
@@ -628,8 +786,69 @@ impl eframe::App for BlipApp {
 
                 let palette = self.theme.palette;
 
-                // Optional right-side Group Info inspector drawer.
-                if self.show_group_info {
+                // Optional dismissible transient error banner.
+                if let Some(err) = self.last_error.clone() {
+                    let mut dismiss = false;
+                    let banner_bg = mix(
+                        palette.panel,
+                        palette.danger,
+                        if palette.dark { 0.22 } else { 0.12 },
+                    );
+                    egui::TopBottomPanel::top("error_banner")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(banner_bg)
+                                .inner_margin(egui::Margin::symmetric(14, 6)),
+                        )
+                        .show_separator_line(false)
+                        .show(ctx, |ui| {
+                            ui.horizontal(|ui| {
+                                let text_w = (ui.available_width() - 32.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::Vec2::new(text_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&err)
+                                                    .size(12.5)
+                                                    .color(palette.text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&err);
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            Icon::Close,
+                                            24.0,
+                                            &palette,
+                                            false,
+                                            true,
+                                            "Dismiss error",
+                                        )
+                                        .clicked()
+                                        {
+                                            dismiss = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    if dismiss {
+                        self.last_error = None;
+                    }
+                }
+
+                // Optional right-side Group Info inspector drawer: docked on
+                // wide viewports, right-anchored overlay on compact viewports
+                // so the transcript keeps comfortable width down to 640px.
+                let compact_drawer = group_info::use_compact_drawer(ctx.viewport_rect().width());
+                if self.show_group_info && !compact_drawer {
                     let close_drawer = self
                         .selected
                         .and_then(|idx| self.chats.get(idx))
@@ -639,6 +858,7 @@ impl eframe::App for BlipApp {
                                 &chat.thread.to_string(),
                                 &chat.title,
                                 group,
+                                false,
                                 &palette,
                             ),
                             None => true,
@@ -670,12 +890,14 @@ impl eframe::App for BlipApp {
                         if let Some(chat) = selected.and_then(|idx| chats.get(idx)) {
                             let thread = chat.thread.clone();
                             let staged = composer.staged(&thread).map(|path| path.to_path_buf());
+                            let staged_size = composer.staged_size(&thread);
                             let draft = composer.draft_mut(&thread);
                             conv_actions = conversation::show(
                                 ui,
                                 chat,
                                 draft,
                                 staged.as_deref(),
+                                staged_size,
                                 picker.is_some(),
                                 thumbnails,
                                 downloading,
@@ -693,10 +915,31 @@ impl eframe::App for BlipApp {
                     self.apply_conversation_action(ctx, action);
                 }
 
+                if self.show_group_info && compact_drawer {
+                    let close_drawer = self
+                        .selected
+                        .and_then(|idx| self.chats.get(idx))
+                        .is_none_or(|chat| match &chat.group {
+                            Some(group) => group_info::show(
+                                ctx,
+                                &chat.thread.to_string(),
+                                &chat.title,
+                                group,
+                                true,
+                                &palette,
+                            ),
+                            None => true,
+                        });
+                    if close_drawer {
+                        self.show_group_info = false;
+                    }
+                }
+
                 // Full-window image lightbox overlay.
                 if let Some(item) = self.lightbox.clone() {
                     if conversation::show_lightbox(ctx, &item, &mut self.thumbnails, &palette) {
                         self.lightbox = None;
+                        self.thumbnails.clear_lightbox();
                     }
                 }
             }
@@ -706,5 +949,284 @@ impl eframe::App for BlipApp {
                     .show(ctx, |ui| link_screen::show(ui, &self.status, &palette));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blip_core::Chat;
+
+    const PEER: &str = "74e246a8-1f2f-4a1a-8e4e-1d6b0a4a5c17";
+
+    fn live_test_app() -> (BlipApp, tokio::sync::mpsc::UnboundedReceiver<Command>) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ev_tx, ev_rx) = mpsc::channel();
+        let app = BlipApp {
+            backend: Backend::Live { commands: cmd_tx },
+            chats: Vec::new(),
+            selected: None,
+            composer: Composer::default(),
+            status: "connecting…".into(),
+            last_error: None,
+            in_flight_attachments: 0,
+            sending_attachment_label: None,
+            inbox: ev_rx,
+            last_read: HashMap::new(),
+            window_focused: true,
+            picker: None,
+            downloading: HashSet::new(),
+            reacting_in_flight: HashSet::new(),
+            pending_updates: PendingUpdates::default(),
+            thumbnails: Thumbnails::default(),
+            reacting_to: None,
+            show_group_info: false,
+            theme: ThemeState::for_test(),
+            search: String::new(),
+            filter: ChatFilter::All,
+            synced: false,
+            lightbox: None,
+        };
+        (app, cmd_rx)
+    }
+
+    fn sample_msg(thread: Thread, id: u64, outgoing: bool, body: &str) -> Message {
+        Message {
+            thread,
+            id,
+            sender_aci: (!outgoing).then(|| PEER.into()),
+            sender_name: (!outgoing).then(|| "Peer".into()),
+            body: body.into(),
+            outgoing,
+            status: outgoing.then_some(MessageStatus::Sent),
+            sent_at: id,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unlinked_event_switches_backend_to_unlinked_and_shuts_down_core() {
+        let (mut app, mut cmd_rx) = live_test_app();
+        app.handle_event(Event::Unlinked("not linked yet".into()));
+
+        assert!(matches!(app.backend, Backend::Unlinked));
+        assert!(!app.synced);
+        assert_eq!(app.status, "not linked yet");
+        assert!(matches!(cmd_rx.try_recv(), Ok(Command::ShutDown)));
+    }
+
+    #[test]
+    fn reconnecting_and_transient_errors_do_not_lock_connection_pill_red() {
+        let (mut app, _cmd_rx) = live_test_app();
+        app.handle_event(Event::Synced);
+        assert_eq!(app.status, "synced");
+
+        // Transient runtime error sets dismissible banner without clobbering status.
+        app.handle_event(Event::Error("decryption: failed".into()));
+        assert_eq!(app.status, "synced");
+        assert_eq!(app.last_error.as_deref(), Some("decryption: failed"));
+
+        // Disconnect surfaces Reconnecting; subsequent Synced recovers.
+        app.handle_event(Event::Reconnecting("stream closed".into()));
+        assert!(app.status.starts_with("reconnecting:"));
+        app.handle_event(Event::Synced);
+        assert_eq!(app.status, "synced");
+    }
+
+    #[test]
+    fn mark_read_is_gated_on_sync_and_window_focus() {
+        let (mut app, mut cmd_rx) = live_test_app();
+        let peer = Thread::Contact(PEER.into());
+        app.handle_event(Event::Chats(vec![Chat {
+            thread: peer.clone(),
+            title: "Peer".into(),
+            is_group: false,
+            group: None,
+        }]));
+        app.select_chat(0);
+
+        // History replay before Synced must not emit MarkRead.
+        app.handle_event(Event::Message(sample_msg(peer.clone(), 10, false, "old 1")));
+        app.handle_event(Event::Message(sample_msg(peer.clone(), 20, false, "old 2")));
+        assert!(cmd_rx.try_recv().is_err(), "no MarkRead during replay");
+
+        // Unfocused window suppresses MarkRead even when Synced arrives.
+        app.set_window_focused(false);
+        app.handle_event(Event::Synced);
+        app.handle_event(Event::Message(sample_msg(peer.clone(), 30, false, "live")));
+        assert!(cmd_rx.try_recv().is_err(), "no MarkRead while unfocused");
+
+        // Regaining focus acknowledges the unread messages once.
+        app.set_window_focused(true);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::MarkRead { thread }) if thread == peer
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_send_restores_draft_without_clobbering_newer_input() {
+        let (mut app, mut cmd_rx) = live_test_app();
+        let peer = Thread::Contact(PEER.into());
+        app.handle_event(Event::Chats(vec![Chat {
+            thread: peer.clone(),
+            title: "Peer".into(),
+            is_group: false,
+            group: None,
+        }]));
+        app.select_chat(0);
+
+        app.composer.draft_mut(&peer).push_str("lost text");
+        app.send_draft();
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::SendText { body, .. }) if body == "lost text"
+        ));
+        assert_eq!(app.composer.draft_mut(&peer), "");
+
+        app.handle_event(Event::SendFailed {
+            thread: peer.clone(),
+            body: "lost text".into(),
+            path: None,
+            error: "send: offline".into(),
+        });
+        assert_eq!(app.composer.draft_mut(&peer), "lost text");
+        assert_eq!(app.last_error.as_deref(), Some("send: offline"));
+    }
+
+    #[test]
+    fn early_receipt_and_reaction_apply_when_message_echo_arrives() {
+        let (mut app, _cmd_rx) = live_test_app();
+        let peer = Thread::Contact(PEER.into());
+        app.handle_event(Event::Status {
+            thread: peer.clone(),
+            message_id: 500,
+            status: MessageStatus::Delivered,
+        });
+        app.handle_event(Event::Reaction {
+            thread: peer.clone(),
+            target_message_id: 500,
+            reactor_aci: PEER.into(),
+            reactor_name: Some("Peer".into()),
+            emoji: "👍".into(),
+            remove: false,
+            outgoing: false,
+        });
+
+        // Message echo arrives after the fast receipt and reaction.
+        app.handle_event(Event::Message(sample_msg(peer.clone(), 500, true, "yo")));
+        assert_eq!(
+            app.chats[0].messages[0].status,
+            Some(MessageStatus::Delivered)
+        );
+        assert_eq!(app.chats[0].messages[0].reactions.len(), 1);
+        assert_eq!(app.chats[0].messages[0].reactions[0].emoji, "👍");
+    }
+
+    #[test]
+    fn in_flight_attachment_status_survives_mirrored_text_until_attachment_echo() {
+        let (mut app, mut cmd_rx) = live_test_app();
+        let peer = Thread::Contact(PEER.into());
+        app.handle_event(Event::Chats(vec![Chat {
+            thread: peer.clone(),
+            title: "Peer".into(),
+            is_group: false,
+            group: None,
+        }]));
+        app.handle_event(Event::Synced);
+        app.select_chat(0);
+
+        app.composer.stage(&peer, PathBuf::from("/tmp/photo.png"));
+        app.send_draft();
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::SendAttachment { .. })
+        ));
+        assert_eq!(app.sidebar_status(), "sending photo.png…");
+
+        // Mirrored outgoing text from phone must NOT clear upload status.
+        app.handle_event(Event::Message(sample_msg(
+            peer.clone(),
+            1,
+            true,
+            "from phone",
+        )));
+        assert_eq!(app.sidebar_status(), "sending photo.png…");
+
+        // Actual attachment echo clears it back to synced.
+        let mut att_msg = sample_msg(peer, 2, true, "");
+        att_msg.attachments.push(Attachment {
+            content_type: "image/png".into(),
+            file_name: Some("photo.png".into()),
+            size: Some(12),
+            width: None,
+            height: None,
+            caption: None,
+            digest: None,
+            local_path: None,
+            flags: 0,
+        });
+        app.handle_event(Event::Message(att_msg));
+        assert_eq!(app.sidebar_status(), "synced");
+    }
+
+    #[test]
+    fn rapid_reaction_clicks_are_guarded_until_echo_or_failure() {
+        let (mut app, mut cmd_rx) = live_test_app();
+        let peer = Thread::Contact(PEER.into());
+        let ctx = egui::Context::default();
+
+        app.apply_conversation_action(
+            &ctx,
+            ConversationAction::React {
+                thread: peer.clone(),
+                target_message_id: 77,
+                emoji: "👍".into(),
+            },
+        );
+        // Second click while still in flight is dropped.
+        app.apply_conversation_action(
+            &ctx,
+            ConversationAction::React {
+                thread: peer.clone(),
+                target_message_id: 77,
+                emoji: String::new(),
+            },
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::SendReaction { emoji, .. }) if emoji == "👍"
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // ReactionFailed releases the guard so the user can retry.
+        app.handle_event(Event::ReactionFailed {
+            thread: peer.clone(),
+            target_message_id: 77,
+            error: "send reaction: offline".into(),
+        });
+        assert_eq!(app.last_error.as_deref(), Some("send reaction: offline"));
+
+        app.apply_conversation_action(
+            &ctx,
+            ConversationAction::React {
+                thread: peer,
+                target_message_id: 77,
+                emoji: "👍".into(),
+            },
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::SendReaction { .. })
+        ));
+    }
+
+    #[test]
+    fn on_exit_sends_shutdown_to_live_core() {
+        let (mut app, mut cmd_rx) = live_test_app();
+        eframe::App::on_exit(&mut app, None);
+        assert!(matches!(cmd_rx.try_recv(), Ok(Command::ShutDown)));
     }
 }

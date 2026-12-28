@@ -9,12 +9,17 @@
 mod common;
 
 use blip_core::model::Thread;
+use blip_core::reactions::reaction_message;
 use blip_core::{last_inbound_message_id, read_receipt_body, receipt_statuses, MessageStatus};
-use presage::libsignal_service::content::{ContentBody, ReceiptMessage};
+use presage::libsignal_service::content::{Content, ContentBody, ReceiptMessage};
+use presage::libsignal_service::protocol::ServiceId;
 use presage::proto::receipt_message;
 use presage::store::ContentsStore;
 
-use common::{data_message, presage_thread, receipt, sync_sent, TempStore, OUR_ACI, PEER_ACI};
+use common::{
+    aci, attachment_pointer, data_message, data_message_attachments, metadata, presage_thread,
+    receipt, sync_sent, typing, TempStore, OUR_ACI, PEER_ACI,
+};
 
 #[test]
 fn a_read_receipt_body_acknowledges_exactly_one_message() {
@@ -133,5 +138,63 @@ async fn nothing_to_acknowledge_when_we_spoke_last() {
     assert_eq!(
         last_inbound_message_id(&only_ours.store, &Thread::NoteToSelf, OUR_ACI).await,
         None
+    );
+}
+
+/// Bug: `last_inbound_message_id` previously took the max timestamp of *any*
+/// stored `Content` from the peer, including inbound reactions and non-message
+/// control payloads — causing read receipts to acknowledge a reaction's
+/// timestamp instead of an actual message.
+#[tokio::test]
+async fn last_inbound_message_id_ignores_reactions_and_control_payloads() {
+    let temp = TempStore::open().await;
+    let store = &temp.store;
+    let thread = presage_thread(PEER_ACI);
+    let ui_thread = Thread::Contact(PEER_ACI.into());
+
+    // Real text message (100) and attachment-only message (200).
+    store
+        .save_message(&thread, data_message(PEER_ACI, OUR_ACI, 100, "hello"))
+        .await
+        .expect("save text");
+    store
+        .save_message(
+            &thread,
+            data_message_attachments(
+                PEER_ACI,
+                OUR_ACI,
+                200,
+                "",
+                vec![attachment_pointer("pic.png", "image/png", 42)],
+            ),
+        )
+        .await
+        .expect("save attachment");
+
+    // Newer inbound reaction (300), empty message (400), and typing indicator (500).
+    let ServiceId::Aci(our_raw_aci) = aci(OUR_ACI) else {
+        panic!("expected ACI");
+    };
+    let reaction = Content {
+        metadata: metadata(PEER_ACI, OUR_ACI, 300),
+        body: ContentBody::DataMessage(reaction_message(our_raw_aci, 100, "👍".into(), false, 300)),
+    };
+    store
+        .save_message(&thread, reaction)
+        .await
+        .expect("save reaction");
+    store
+        .save_message(&thread, data_message(PEER_ACI, OUR_ACI, 400, ""))
+        .await
+        .expect("save empty");
+    store
+        .save_message(&thread, typing(PEER_ACI, OUR_ACI, 500))
+        .await
+        .expect("save typing");
+
+    assert_eq!(
+        last_inbound_message_id(store, &ui_thread, OUR_ACI).await,
+        Some(200),
+        "must acknowledge the attachment message, never reactions or control payloads"
     );
 }

@@ -4,8 +4,8 @@ mod common;
 
 use blip_core::model::{GroupInfo, GroupMember, Thread};
 use blip_core::{
-    chat_list_from_store, content_has_group_context, display_name, group_revision, short_aci,
-    uncached_profile_targets,
+    chat_list_from_store, content_has_group_context, display_name, filter_unattempted_targets,
+    group_revision, short_aci, uncached_profile_targets,
 };
 use presage::libsignal_service::content::{
     Content, ContentBody, DataMessage, GroupContextV2, SyncMessage,
@@ -324,4 +324,27 @@ async fn signal_connection_resolves_cached_profile_name_or_short_aci() {
         after_group.group.as_ref().unwrap().members[1].name,
         "Grace Hopper"
     );
+}
+
+#[test]
+fn filter_unattempted_targets_deduplicates_until_profile_key_changes() {
+    use std::collections::HashSet;
+
+    let peer = raw_aci(PEER_ACI);
+    let other = raw_aci(UNKNOWN_ACI);
+    let key_v1 = ProfileKey::create([1u8; 32]);
+    let key_v2 = ProfileKey::create([2u8; 32]);
+
+    let mut attempted = HashSet::new();
+    let first = filter_unattempted_targets(vec![(peer, key_v1), (other, key_v1)], &mut attempted);
+    assert_eq!(first, vec![(peer, key_v1), (other, key_v1)]);
+
+    // Repeating the same (aci, key) pairs is skipped so failed lookups are not
+    // hammered on every live contact/group refresh.
+    let second = filter_unattempted_targets(vec![(peer, key_v1), (other, key_v1)], &mut attempted);
+    assert!(second.is_empty());
+
+    // A rotated profile key for an existing peer is accepted again.
+    let rotated = filter_unattempted_targets(vec![(peer, key_v2)], &mut attempted);
+    assert_eq!(rotated, vec![(peer, key_v2)]);
 }

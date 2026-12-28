@@ -9,7 +9,7 @@ mod common;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use blip_core::messages::message_from_content;
-use blip_core::model::Thread;
+use blip_core::model::{MessageStatus, Thread};
 use blip_core::run_stream_loop;
 use blip_core::{from_thread, to_thread, CORE_STACK_SIZE};
 
@@ -81,6 +81,7 @@ fn message_from_content_inbound_is_not_outgoing() {
     assert_eq!(message.sender_name.as_deref(), Some("Peer"));
     assert_eq!(message.sent_at, 1_700_000_000_000);
     assert_eq!(message.id, message.sent_at);
+    assert_eq!(message.status, None, "inbound messages carry no status");
 }
 
 /// Bug: messages sent from *our* primary device arrive as a
@@ -95,6 +96,11 @@ fn message_from_content_self_sync_is_outgoing_note_to_self() {
     assert_eq!(message.thread, Thread::NoteToSelf);
     assert_eq!(message.body, "sent from phone");
     assert_eq!(message.sender_name, None);
+    assert_eq!(
+        message.status,
+        Some(MessageStatus::Sent),
+        "replayed outgoing messages preserve Sent status across restarts"
+    );
     assert_eq!(message.sent_at, 1_700_000_000_001);
 }
 
@@ -314,4 +320,102 @@ async fn stream_items_and_commands_interleave() {
             stream_task.abort();
         })
         .await;
+}
+
+/// Bug: `data_dir()` called `env::var("HOME").expect(...)`, panicking on
+/// Windows and ignoring `XDG_DATA_HOME` on Linux / Application Support on macOS.
+#[test]
+fn data_dir_resolves_per_platform_and_returns_error_when_unset() {
+    use blip_core::core::{data_dir_for, DataDirPlatform};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    let os = OsStr::new;
+
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::Linux,
+            Some(os("/custom/xdg")),
+            Some(os("/home/alice")),
+            None,
+            None,
+        ),
+        Ok(PathBuf::from("/custom/xdg/blip"))
+    );
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::Linux,
+            Some(os("")),
+            Some(os("/home/alice")),
+            None,
+            None,
+        ),
+        Ok(PathBuf::from("/home/alice/.local/share/blip")),
+        "empty XDG_DATA_HOME falls back to HOME"
+    );
+    assert!(data_dir_for(DataDirPlatform::Linux, None, None, None, None).is_err());
+
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::MacOs,
+            Some(os("/ignored")),
+            Some(os("/Users/alice")),
+            None,
+            None,
+        ),
+        Ok(PathBuf::from(
+            "/Users/alice/Library/Application Support/blip"
+        ))
+    );
+    assert!(data_dir_for(DataDirPlatform::MacOs, None, None, None, None).is_err());
+
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::Windows,
+            None,
+            None,
+            Some(os("C:\\Users\\alice\\AppData\\Local")),
+            Some(os("C:\\Users\\alice")),
+        ),
+        Ok(PathBuf::from("C:\\Users\\alice\\AppData\\Local").join("blip"))
+    );
+    assert_eq!(
+        data_dir_for(
+            DataDirPlatform::Windows,
+            None,
+            None,
+            Some(os("")),
+            Some(os("C:\\Users\\alice")),
+        ),
+        Ok(PathBuf::from("C:\\Users\\alice").join("blip"))
+    );
+    assert!(data_dir_for(DataDirPlatform::Windows, None, None, None, None).is_err());
+}
+
+#[test]
+fn fallback_sent_message_preserves_body_attachment_and_sent_status() {
+    use blip_core::core::fallback_sent_message;
+    use blip_core::model::Attachment;
+
+    let thread = Thread::Contact(PEER_ACI.into());
+    let att = Attachment {
+        content_type: "image/png".into(),
+        file_name: Some("photo.png".into()),
+        size: Some(42),
+        width: None,
+        height: None,
+        caption: Some("hi".into()),
+        digest: Some("ab".repeat(32)),
+        local_path: Some("/cache/ab".into()),
+        flags: 0,
+    };
+
+    let msg = fallback_sent_message(&thread, 1_700_000_000_123, "hi".into(), Some(att.clone()));
+    assert_eq!(msg.thread, thread);
+    assert_eq!(msg.id, 1_700_000_000_123);
+    assert_eq!(msg.sent_at, 1_700_000_000_123);
+    assert!(msg.outgoing);
+    assert_eq!(msg.status, Some(MessageStatus::Sent));
+    assert_eq!(msg.body, "hi");
+    assert_eq!(msg.attachments, vec![att]);
 }

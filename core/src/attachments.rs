@@ -19,16 +19,37 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use presage::libsignal_service::content::AttachmentPointer;
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::proto::DataMessage;
 use presage::store::{ContentExt, ContentsStore};
 
+use crate::core::ensure_private_dir;
 use crate::messages::{content_pointers, hex_digest};
 use crate::model::{Message, Thread};
 use crate::store::stored_contents;
+
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_part_path(dir: &Path, prefix: &str) -> PathBuf {
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{prefix}.{}-{seq}.part", std::process::id()))
+}
+
+fn create_private_part(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
 
 /// Largest attachment we will send, in bytes (M4 spec, decision 3).
 ///
@@ -112,30 +133,92 @@ pub fn is_cached(dir: &Path, digest: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Write attachment bytes into the cache atomically: `<digest>.part` first,
-/// then rename, so only complete files ever exist under the real name.
+/// Write attachment bytes into the cache atomically: a unique owner-only
+/// (`0600`) `.part` sibling first, then rename, so only complete files ever
+/// exist under the real name and concurrent downloads cannot clobber each
+/// other's partial file.
 pub fn write_cached(dir: &Path, digest: &str, bytes: &[u8]) -> Result<PathBuf, AttachmentError> {
     let path = cache_path(dir, digest)?;
-    fs::create_dir_all(dir).map_err(AttachmentError::Io)?;
-    let part = dir.join(format!("{digest}.part"));
-    fs::write(&part, bytes).map_err(AttachmentError::Io)?;
-    fs::rename(&part, &path).map_err(AttachmentError::Io)?;
+    ensure_private_dir(dir).map_err(AttachmentError::Io)?;
+    let part = next_part_path(dir, digest);
+    let write_res = create_private_part(&part).and_then(|mut file| file.write_all(bytes));
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&part);
+        return Err(AttachmentError::Io(err));
+    }
+    if let Err(err) = fs::rename(&part, &path) {
+        let _ = fs::remove_file(&part);
+        return Err(AttachmentError::Io(err));
+    }
     Ok(path)
 }
 
-/// Copy a local file into the cache under `digest`, atomically.
+/// Copy a local file into the cache under `digest`, atomically, with `0600`
+/// permissions (never inheriting world-readable mode bits from `src`).
 ///
-/// Used after a successful upload: the server-side digest is only known
-/// once the pointer comes back, and the plaintext is still on disk at the
-/// path we sent from. Caching it means our own photo renders at once
-/// instead of waiting for a download of bytes we already have.
+/// Used when seeding the cache from a file on disk.
 pub fn copy_into_cache(dir: &Path, digest: &str, src: &Path) -> Result<PathBuf, AttachmentError> {
     let path = cache_path(dir, digest)?;
-    fs::create_dir_all(dir).map_err(AttachmentError::Io)?;
-    let part = dir.join(format!("{digest}.part"));
-    fs::copy(src, &part).map_err(AttachmentError::Io)?;
-    fs::rename(&part, &path).map_err(AttachmentError::Io)?;
+    ensure_private_dir(dir).map_err(AttachmentError::Io)?;
+    let part = next_part_path(dir, digest);
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut reader = fs::File::open(src)?;
+        let mut writer = create_private_part(&part)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&part);
+        return Err(AttachmentError::Io(err));
+    }
+    if let Err(err) = fs::rename(&part, &path) {
+        let _ = fs::remove_file(&part);
+        return Err(AttachmentError::Io(err));
+    }
     Ok(path)
+}
+
+/// Owner-only temporary file holding exact uploaded plaintext bytes until the
+/// server returns the ciphertext digest, eliminating any TOCTOU mismatch if
+/// the original file changes during upload. Cleaned up on drop if uncommitted.
+pub struct StagedCacheFile {
+    dir: PathBuf,
+    part: PathBuf,
+    committed: bool,
+}
+
+impl StagedCacheFile {
+    /// Write `bytes` to a unique `0600` staging file inside `dir`.
+    pub fn write(dir: &Path, bytes: &[u8]) -> Result<Self, AttachmentError> {
+        ensure_private_dir(dir).map_err(AttachmentError::Io)?;
+        let part = next_part_path(dir, ".upload");
+        let write_res = create_private_part(&part).and_then(|mut file| file.write_all(bytes));
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&part);
+            return Err(AttachmentError::Io(err));
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            part,
+            committed: false,
+        })
+    }
+
+    /// Atomically publish the staged bytes under `digest`.
+    pub fn commit(mut self, digest: &str) -> Result<PathBuf, AttachmentError> {
+        let path = cache_path(&self.dir, digest)?;
+        fs::rename(&self.part, &path).map_err(AttachmentError::Io)?;
+        self.committed = true;
+        Ok(path)
+    }
+}
+
+impl Drop for StagedCacheFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.part);
+        }
+    }
 }
 
 /// Point each attachment at its cached file, when there is one.

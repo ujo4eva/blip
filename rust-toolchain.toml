@@ -1,12 +1,12 @@
 # Pinned to the toolchain blip is known to build and test green on
-# (43 tests, `cargo test --workspace`).
+# (`cargo test --workspace`, enforced by `.github/workflows/ci.yml`).
 #
 # Pin the exact patch, not "stable": presage compiles libsignal as native
 # C++ via cmake/bindgen, so a new rustc can break the build in ways only a
-# real build catches. There is no CI here to catch it for us.
+# real build catches.
 #
 # To bump: install the new toolchain, run
-#   cargo test --workspace && cargo clippy --workspace --all-targets
+#   cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 # and if it is green, update the channel below and commit.
 [toolchain]
 channel = "1.99.1"

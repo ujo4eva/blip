@@ -8,7 +8,14 @@
 //!   - a message for an unknown thread created a chat with a `contact:…`
 //!     title instead of the sender's name
 
+use std::collections::VecDeque;
+
 use blip_core::{Chat, GroupInfo, Message, MessageStatus, Reaction, Thread};
+
+/// Maximum buffered out-of-order status/reaction updates kept per queue while
+/// waiting for their target message to arrive (e.g. a fast delivery receipt
+/// racing ahead of a send echo).
+const MAX_PENDING_UPDATES: usize = 256;
 
 /// Sidebar filter chip selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -272,50 +279,64 @@ pub struct FilterCounts {
 }
 
 pub fn filter_counts(chats: &[ChatEntry], query: &str) -> FilterCounts {
-    FilterCounts {
-        unread: chats
-            .iter()
-            .filter(|entry| entry.unread_count > 0 && chat_matches_query(entry, query))
-            .count(),
-        groups: chats
-            .iter()
-            .filter(|entry| entry.is_group && chat_matches_query(entry, query))
-            .count(),
+    let needle = query.trim().to_lowercase();
+    let mut unread = 0;
+    let mut groups = 0;
+    for entry in chats {
+        let is_unread = entry.unread_count > 0;
+        let is_group = entry.is_group;
+        if !is_unread && !is_group {
+            continue;
+        }
+        if needle.is_empty() || chat_matches_needle(entry, &needle) {
+            if is_unread {
+                unread += 1;
+            }
+            if is_group {
+                groups += 1;
+            }
+        }
     }
+    FilterCounts { unread, groups }
 }
 
 /// Case-insensitive match against the title, member roster, every message
 /// body, sender labels, and attachment file names — not just the preview line.
+#[cfg(test)]
 pub fn chat_matches_query(entry: &ChatEntry, query: &str) -> bool {
     let needle = query.trim().to_lowercase();
+    chat_matches_needle(entry, &needle)
+}
+
+fn chat_matches_needle(entry: &ChatEntry, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if entry.title.to_lowercase().contains(&needle) {
+    if entry.title.to_lowercase().contains(needle) {
         return true;
     }
     if let Some(group) = &entry.group {
         if group.members.iter().any(|member| {
-            member.name.to_lowercase().contains(&needle)
-                || member.aci.to_lowercase().contains(&needle)
+            member.name.to_lowercase().contains(needle)
+                || member.aci.to_lowercase().contains(needle)
         }) {
             return true;
         }
     }
     entry.messages.iter().any(|message| {
-        message.body.to_lowercase().contains(&needle)
+        message.body.to_lowercase().contains(needle)
             || message
                 .sender_name
                 .as_deref()
-                .is_some_and(|name| name.to_lowercase().contains(&needle))
+                .is_some_and(|name| name.to_lowercase().contains(needle))
             || message.attachments.iter().any(|attachment| {
                 attachment
                     .file_name
                     .as_deref()
-                    .is_some_and(|name| name.to_lowercase().contains(&needle))
+                    .is_some_and(|name| name.to_lowercase().contains(needle))
                     || attachment_preview_label(attachment)
                         .to_lowercase()
-                        .contains(&needle)
+                        .contains(needle)
             })
     })
 }
@@ -323,6 +344,7 @@ pub fn chat_matches_query(entry: &ChatEntry, query: &str) -> bool {
 /// Indices into `chats` matching `filter` and case-insensitive `query`,
 /// sorted by most recent activity descending (with original order as tie-breaker).
 pub fn visible_chat_indices(chats: &[ChatEntry], query: &str, filter: ChatFilter) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
     let mut indices: Vec<usize> = chats
         .iter()
         .enumerate()
@@ -331,7 +353,7 @@ pub fn visible_chat_indices(chats: &[ChatEntry], query: &str, filter: ChatFilter
             ChatFilter::Unread => entry.unread_count > 0,
             ChatFilter::Groups => entry.is_group,
         })
-        .filter(|(_, entry)| chat_matches_query(entry, query))
+        .filter(|(_, entry)| chat_matches_needle(entry, &needle))
         .map(|(idx, _)| idx)
         .collect();
 
@@ -407,24 +429,24 @@ fn collapse_whitespace(text: &str) -> String {
 ///
 /// Receipts can arrive out of order (a read receipt from another of our
 /// devices before the peer's delivery receipt), so status only ever moves
-/// forward. Unknown message ids are ignored: a receipt may refer to a message
-/// that is not in the open transcript.
+/// forward. Returns `true` when the target message was found and updated.
 pub fn set_status(
     chats: &mut [ChatEntry],
     thread: &Thread,
     message_id: u64,
     status: MessageStatus,
-) {
+) -> bool {
     let Some(entry) = chats.iter_mut().find(|entry| &entry.thread == thread) else {
-        return;
+        return false;
     };
     let Some(message) = entry.messages.iter_mut().find(|m| m.id == message_id) else {
-        return;
+        return false;
     };
     message.status = Some(match message.status {
         Some(current) => current.merge(status),
         None => status,
     });
+    true
 }
 
 /// Record that a downloaded attachment is now on disk.
@@ -457,30 +479,99 @@ pub fn set_attachment_path(
 ///
 /// Signal allows at most one active reaction per reactor per message, so any
 /// previous reaction from the same `reactor_aci` is replaced (or cleared when
-/// `remove` is true). Unknown threads or message ids are silently ignored —
-/// peers may react to messages sent before blip was linked.
+/// `remove` is true). Returns `true` when the target message was found.
 pub fn apply_reaction(
     chats: &mut [ChatEntry],
     thread: &Thread,
     target_message_id: u64,
     reaction: Reaction,
     remove: bool,
-) {
+) -> bool {
     let Some(entry) = chats.iter_mut().find(|entry| &entry.thread == thread) else {
-        return;
+        return false;
     };
     let Some(message) = entry
         .messages
         .iter_mut()
         .find(|m| m.id == target_message_id)
     else {
-        return;
+        return false;
     };
     message
         .reactions
         .retain(|existing| existing.reactor_aci != reaction.reactor_aci);
     if !remove {
         message.reactions.push(reaction);
+    }
+    true
+}
+
+/// Bounded buffer for receipts and reactions that arrive before their target
+/// message has been inserted into `chats` (e.g. a fast delivery receipt racing
+/// ahead of `sent_message_event`).
+#[derive(Debug, Default)]
+pub struct PendingUpdates {
+    statuses: VecDeque<(Thread, u64, MessageStatus)>,
+    reactions: VecDeque<(Thread, u64, Reaction, bool)>,
+}
+
+impl PendingUpdates {
+    pub fn record_status(&mut self, thread: Thread, message_id: u64, status: MessageStatus) {
+        if let Some((_, _, existing)) = self
+            .statuses
+            .iter_mut()
+            .find(|(t, id, _)| *t == thread && *id == message_id)
+        {
+            *existing = existing.merge(status);
+            return;
+        }
+        if self.statuses.len() >= MAX_PENDING_UPDATES {
+            self.statuses.pop_front();
+        }
+        self.statuses.push_back((thread, message_id, status));
+    }
+
+    pub fn record_reaction(
+        &mut self,
+        thread: Thread,
+        target_message_id: u64,
+        reaction: Reaction,
+        remove: bool,
+    ) {
+        if self.reactions.len() >= MAX_PENDING_UPDATES {
+            self.reactions.pop_front();
+        }
+        self.reactions
+            .push_back((thread, target_message_id, reaction, remove));
+    }
+
+    /// Apply and remove any buffered updates targeting `(thread, message_id)`.
+    pub fn drain_for_message(&mut self, chats: &mut [ChatEntry], thread: &Thread, message_id: u64) {
+        let mut matched_statuses = Vec::new();
+        self.statuses.retain(|(t, id, status)| {
+            if t == thread && *id == message_id {
+                matched_statuses.push(*status);
+                false
+            } else {
+                true
+            }
+        });
+        for status in matched_statuses {
+            set_status(chats, thread, message_id, status);
+        }
+
+        let mut matched_reactions = Vec::new();
+        self.reactions.retain(|(t, id, reaction, remove)| {
+            if t == thread && *id == message_id {
+                matched_reactions.push((reaction.clone(), *remove));
+                false
+            } else {
+                true
+            }
+        });
+        for (reaction, remove) in matched_reactions {
+            apply_reaction(chats, thread, message_id, reaction, remove);
+        }
     }
 }
 
@@ -1291,5 +1382,51 @@ mod tests {
             2,
             "group and Ada both have trailing inbound messages"
         );
+    }
+
+    #[test]
+    fn pending_updates_apply_early_receipts_and_reactions_when_message_arrives() {
+        let thread = Thread::Contact(ACI.into());
+        let mut chats = Vec::new();
+        let mut pending = PendingUpdates::default();
+
+        // Fast delivery + read receipts and a reaction arrive before the message echo.
+        assert!(!set_status(
+            &mut chats,
+            &thread,
+            42,
+            MessageStatus::Delivered
+        ));
+        pending.record_status(thread.clone(), 42, MessageStatus::Delivered);
+        pending.record_status(thread.clone(), 42, MessageStatus::Read);
+        pending.record_status(thread.clone(), 42, MessageStatus::Delivered);
+
+        let react = Reaction {
+            emoji: "👍".into(),
+            reactor_aci: ACI.into(),
+            reactor_name: Some("Peer".into()),
+            outgoing: false,
+        };
+        assert!(!apply_reaction(
+            &mut chats,
+            &thread,
+            42,
+            react.clone(),
+            false
+        ));
+        pending.record_reaction(thread.clone(), 42, react.clone(), false);
+
+        // Now the send echo arrives with initial `Sent` status.
+        push_message(&mut chats, outgoing_message(42, Some(MessageStatus::Sent)));
+        pending.drain_for_message(&mut chats, &thread, 42);
+
+        assert_eq!(chats[0].messages[0].status, Some(MessageStatus::Read));
+        assert_eq!(chats[0].messages[0].reactions, vec![react]);
+
+        // Buffer stays bounded when unknown pre-link receipts flood in.
+        for id in 0..(MAX_PENDING_UPDATES as u64 + 50) {
+            pending.record_status(thread.clone(), 1000 + id, MessageStatus::Delivered);
+        }
+        assert_eq!(pending.statuses.len(), MAX_PENDING_UPDATES);
     }
 }

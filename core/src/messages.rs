@@ -7,7 +7,7 @@
 use presage::libsignal_service::content::{AttachmentPointer, Content, ContentBody};
 use presage::store::{ContentExt, Thread as PresageThread};
 
-use crate::model::{Attachment, Message, Thread};
+use crate::model::{Attachment, Message, MessageStatus, Thread};
 use crate::store::to_thread;
 
 /// The text body of a `Content`, if it carries a message at all.
@@ -67,7 +67,7 @@ pub fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn attachment_from_pointer(pointer: &AttachmentPointer) -> Attachment {
+pub(crate) fn attachment_from_pointer(pointer: &AttachmentPointer) -> Attachment {
     Attachment {
         content_type: pointer.content_type.clone().unwrap_or_default(),
         file_name: pointer.file_name.clone(),
@@ -132,7 +132,7 @@ pub fn message_from_content(
         sender_name,
         body,
         outgoing,
-        status: None,
+        status: outgoing.then_some(MessageStatus::Sent),
         sent_at,
         attachments: attachment_list,
         reactions: Vec::new(),

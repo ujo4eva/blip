@@ -101,13 +101,22 @@ pub async fn stored_contents<S: ContentsStore>(
     Some(contents)
 }
 
+/// Whether `content` is a renderable message (non-empty text or attachment)
+/// rather than a reaction, receipt, typing indicator, or empty control payload.
+pub fn is_renderable_message_content(content: &Content) -> bool {
+    crate::reactions::content_reaction(content).is_none()
+        && (content_body(content).is_some_and(|b| !b.is_empty())
+            || !content_attachments(content).is_empty())
+}
+
 /// The newest message in a thread that *they* sent us — the one a read
 /// receipt must refer to.
 ///
 /// A read receipt acknowledges one message id, and Signal clients acknowledge
 /// the last one they displayed. Returns `None` when there is nothing to
 /// acknowledge (we last spoke, or the thread is empty), so the UI does not
-/// send a pointless receipt.
+/// send a pointless receipt. Reactions and non-message control payloads are
+/// excluded so we never send a receipt for a reaction's timestamp.
 pub async fn last_inbound_message_id<S: ContentsStore>(
     store: &S,
     thread: &Thread,
@@ -118,7 +127,10 @@ pub async fn last_inbound_message_id<S: ContentsStore>(
         .iter()
         // Our own sends are stored with our ACI as sender (and mirrored to
         // self as a sync message), so anything else came from them.
-        .filter(|content| content.metadata.sender.service_id_string() != our_aci)
+        .filter(|content| {
+            content.metadata.sender.service_id_string() != our_aci
+                && is_renderable_message_content(content)
+        })
         .map(|content| content.timestamp())
         .max()
 }
@@ -291,6 +303,22 @@ pub async fn uncached_profile_targets<S: ContentsStore>(
     }
 
     targets
+}
+
+/// Keep only `(aci, key)` pairs that have not already been attempted in this
+/// session, recording each newly accepted pair in `attempted`.
+///
+/// Prevents live re-hydration triggers (contact sync, group messages) from
+/// repeatedly hammering failed profile lookups while still fetching newly
+/// discovered contacts or rotated profile keys.
+pub fn filter_unattempted_targets(
+    targets: Vec<(Aci, ProfileKey)>,
+    attempted: &mut HashSet<(Aci, [u8; 32])>,
+) -> Vec<(Aci, ProfileKey)> {
+    targets
+        .into_iter()
+        .filter(|(aci, key)| attempted.insert((*aci, key.bytes)))
+        .collect()
 }
 
 /// Build the UI chat list directly from a [`ContentsStore`]: Note to Self,

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/ujo4eva/blip/actions/workflows/ci.yml/badge.svg)](https://github.com/ujo4eva/blip/actions/workflows/ci.yml)
 
-An unofficial, native [Signal](https://signal.org) messenger client for Linux, macOS, and Windows — written in Rust with [egui](https://github.com/emilk/egui), linking to your phone as a companion device (the same role Signal Desktop plays). No browser engine.
+An unofficial, native [Signal](https://signal.org) messenger client written in Rust with [egui](https://github.com/emilk/egui), linking to your phone as a companion device (the same role Signal Desktop plays). No browser engine. Developed and CI-tested on Linux (with cross-platform data paths for macOS and Windows, though macOS/Windows builds are currently experimental).
 
 > **Status:** working end to end on a linked device: linking, live messaging in both directions, history, delivery/read receipts, attachments (photos and files, 1:1 and groups), reactions, and group metadata with Signal profile names. Hardening, notifications, and packaging (M6) are next; see the roadmap below.
 
@@ -10,14 +10,14 @@ An unofficial, native [Signal](https://signal.org) messenger client for Linux, m
 
 ## Building
 
-Prerequisites: Rust (pinned via `rust-toolchain.toml`), `protoc`, `cmake`, `perl`, `clang`/`libclang`, OpenSSL, and CMake.
+Prerequisites: Rust (pinned via `rust-toolchain.toml`), `build-essential` (or C/C++ toolchain), `pkg-config`, `protoc`, `cmake`, `perl`, `clang`/`libclang`, and OpenSSL development headers (`libssl-dev`).
 
 ```
 cargo run -p blip -- --demo    # offline sample chats, no Signal connection
 cargo run -p blip              # linked device: link, then chat
 ```
 
-Linking is a separate step (it prints a QR code URL to scan):
+Linking is a separate step — it writes a temporary owner-only (`0600`) QR SVG, opens it in your default viewer, prints the raw provisioning URL, and removes the SVG automatically when linking exits:
 
 ```
 cargo run -p blip-core --example link
@@ -71,6 +71,12 @@ Read markers synced *from* the phone are not available: the underlying
 libsignal-service build has no sync-message read variant, so a chat read on
 the phone does not tick our bubbles (and vice versa). Receipts sent by the
 peer still do.
+
+### Security & privacy
+
+- **Local store encryption (`BLIP_PASSPHRASE`):** By default, `store.db3` (which holds Signal keys and message history) is opened without a passphrase. Set `BLIP_PASSPHRASE` in the environment when linking and running `blip` to encrypt the SQLite database at rest. On Unix, blip restricts the data directory and attachment cache to `0700` and created files to `0600`. OS keyring integration is planned for M6.
+- **Attachment cache:** Downloaded and sent attachments are cached as plaintext files under `<data_dir>/attachments/` (`0700`/`0600` on Unix), even when `BLIP_PASSPHRASE` is set.
+- **Identity key changes (`OnNewIdentity::Trust`):** blip currently accepts changed contact identity keys automatically without an interactive safety-number verification prompt. Interactive trust/verification handling is planned for M6.
 
 ### Known limitations (planned)
 

@@ -9,16 +9,27 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 
 use blip_core::model::Attachment;
 use eframe::egui;
 
 use crate::icons::mime_essence;
 
-/// Longest edge, in pixels, of a decoded thumbnail. Bounds texture memory
-/// regardless of the photo's real size; the bubble draws smaller still.
+/// Longest edge, in pixels, of a decoded inline thumbnail. Bounds texture
+/// memory regardless of the photo's real size; the bubble draws smaller still.
 pub const THUMBNAIL_EDGE: u32 = 512;
+
+/// Longest edge, in pixels, of the single active full-screen lightbox image.
+/// Crisp on retina/desktop displays while staying within common GPU limits.
+pub const LIGHTBOX_EDGE: u32 = 2048;
+
+/// Maximum number of inline thumbnail textures retained in GPU memory at once.
+pub const MAX_CACHED_TEXTURES: usize = 96;
+
+/// Fixed background decode thread count so scrolling media-heavy chats never
+/// spawns unbounded OS threads.
+const THUMBNAIL_WORKERS: usize = 2;
 
 /// Longest edge, in points, of an image drawn in a bubble.
 pub const BUBBLE_IMAGE_EDGE: f32 = 300.0;
@@ -106,11 +117,34 @@ pub fn fit_within(size: egui::Vec2, edge: f32) -> egui::Vec2 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeKind {
+    Thumbnail,
+    Lightbox,
+}
+
+struct DecodeJob {
+    path: PathBuf,
+    kind: DecodeKind,
+    ctx: egui::Context,
+}
+
+struct DecodeResult {
+    path: PathBuf,
+    kind: DecodeKind,
+    image: Option<egui::ColorImage>,
+}
+
 enum Thumbnail {
     Decoding,
     Ready(egui::TextureHandle),
     /// Not an image we can decode; drawn as a file tile instead.
     Failed,
+}
+
+struct CacheEntry {
+    state: Thumbnail,
+    last_used: u64,
 }
 
 /// What [`Thumbnails::get`] has for a file right now.
@@ -120,11 +154,37 @@ pub enum ThumbnailState<'a> {
     Failed,
 }
 
-/// Decoded images, one texture per file path, decoded on worker threads.
+/// Select the least-recently-used evictable keys once a cache exceeds `cap`.
+fn lru_eviction_keys<'a, K: Eq + std::hash::Hash>(
+    items: impl Iterator<Item = (&'a K, u64, bool)>,
+    total_len: usize,
+    cap: usize,
+) -> Vec<&'a K> {
+    if total_len <= cap {
+        return Vec::new();
+    }
+    let overflow = total_len - cap;
+    let mut evictable: Vec<(&'a K, u64)> = items
+        .filter(|(_, _, can_evict)| *can_evict)
+        .map(|(k, tick, _)| (k, tick))
+        .collect();
+    evictable.sort_by_key(|(_, tick)| *tick);
+    evictable
+        .into_iter()
+        .take(overflow)
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// Decoded images: a bounded LRU cache of inline thumbnails plus one active
+/// high-resolution slot for the lightbox, backed by a fixed worker pool.
 pub struct Thumbnails {
-    entries: HashMap<PathBuf, Thumbnail>,
-    done_tx: mpsc::Sender<(PathBuf, Option<egui::ColorImage>)>,
-    done_rx: mpsc::Receiver<(PathBuf, Option<egui::ColorImage>)>,
+    entries: HashMap<PathBuf, CacheEntry>,
+    lightbox: Option<(PathBuf, Thumbnail)>,
+    tick: u64,
+    job_tx: Option<mpsc::Sender<DecodeJob>>,
+    done_tx: mpsc::Sender<DecodeResult>,
+    done_rx: mpsc::Receiver<DecodeResult>,
 }
 
 impl Default for Thumbnails {
@@ -132,6 +192,9 @@ impl Default for Thumbnails {
         let (done_tx, done_rx) = mpsc::channel();
         Self {
             entries: HashMap::new(),
+            lightbox: None,
+            tick: 0,
+            job_tx: None,
             done_tx,
             done_rx,
         }
@@ -139,58 +202,180 @@ impl Default for Thumbnails {
 }
 
 impl Thumbnails {
-    /// Upload finished decodes as textures. Call once per frame.
-    pub fn pump(&mut self, ctx: &egui::Context) {
-        while let Ok((path, image)) = self.done_rx.try_recv() {
-            let entry = match image {
-                Some(image) => Thumbnail::Ready(ctx.load_texture(
-                    path.to_string_lossy(),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                )),
-                None => Thumbnail::Failed,
-            };
-            self.entries.insert(path, entry);
+    fn ensure_workers(&mut self) -> &mpsc::Sender<DecodeJob> {
+        self.job_tx.get_or_insert_with(|| {
+            let (job_tx, job_rx) = mpsc::channel::<DecodeJob>();
+            let shared_rx = Arc::new(Mutex::new(job_rx));
+            for idx in 0..THUMBNAIL_WORKERS {
+                let rx = Arc::clone(&shared_rx);
+                let done_tx = self.done_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("blip-img-{idx}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let Ok(guard) = rx.lock() else { break };
+                            guard.recv()
+                        };
+                        let Ok(job) = job else { break };
+                        let edge = match job.kind {
+                            DecodeKind::Thumbnail => THUMBNAIL_EDGE,
+                            DecodeKind::Lightbox => LIGHTBOX_EDGE,
+                        };
+                        let image = decode_bounded(&job.path, edge);
+                        let _ = done_tx.send(DecodeResult {
+                            path: job.path,
+                            kind: job.kind,
+                            image,
+                        });
+                        job.ctx.request_repaint();
+                    });
+            }
+            job_tx
+        })
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict_if_needed(&mut self) {
+        let keys: Vec<PathBuf> = lru_eviction_keys(
+            self.entries
+                .iter()
+                .map(|(k, v)| (k, v.last_used, !matches!(v.state, Thumbnail::Decoding))),
+            self.entries.len(),
+            MAX_CACHED_TEXTURES,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        for key in keys {
+            self.entries.remove(&key);
         }
     }
 
-    /// The texture for `path`, starting a decode the first time it is asked.
-    pub fn get(&mut self, ctx: &egui::Context, path: &Path) -> ThumbnailState<'_> {
-        if !self.entries.contains_key(path) {
-            self.entries.insert(path.to_path_buf(), Thumbnail::Decoding);
-            let tx = self.done_tx.clone();
-            let ctx = ctx.clone();
-            let owned = path.to_path_buf();
-            let spawned = std::thread::Builder::new()
-                .name("blip-thumbnail".into())
-                .spawn(move || {
-                    let image = decode_thumbnail(&owned);
-                    let _ = tx.send((owned, image));
-                    ctx.request_repaint();
-                });
-            if spawned.is_err() {
-                self.entries.insert(path.to_path_buf(), Thumbnail::Failed);
+    /// Upload finished decodes as textures. Call once per frame.
+    pub fn pump(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.done_rx.try_recv() {
+            match done.kind {
+                DecodeKind::Thumbnail => {
+                    let tick = self.next_tick();
+                    let state = match done.image {
+                        Some(image) => Thumbnail::Ready(ctx.load_texture(
+                            done.path.to_string_lossy(),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        )),
+                        None => Thumbnail::Failed,
+                    };
+                    self.entries.insert(
+                        done.path,
+                        CacheEntry {
+                            state,
+                            last_used: tick,
+                        },
+                    );
+                    self.evict_if_needed();
+                }
+                DecodeKind::Lightbox => {
+                    if self
+                        .lightbox
+                        .as_ref()
+                        .is_some_and(|(active, _)| active == &done.path)
+                    {
+                        let state = match done.image {
+                            Some(image) => Thumbnail::Ready(ctx.load_texture(
+                                format!("lightbox:{}", done.path.display()),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            )),
+                            None => Thumbnail::Failed,
+                        };
+                        self.lightbox = Some((done.path, state));
+                    }
+                }
             }
         }
-        match &self.entries[path] {
+    }
+
+    /// The thumbnail texture for `path`, queueing a decode on the worker pool
+    /// the first time it is asked.
+    pub fn get(&mut self, ctx: &egui::Context, path: &Path) -> ThumbnailState<'_> {
+        let tick = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.last_used = tick;
+        } else {
+            self.entries.insert(
+                path.to_path_buf(),
+                CacheEntry {
+                    state: Thumbnail::Decoding,
+                    last_used: tick,
+                },
+            );
+            let job = DecodeJob {
+                path: path.to_path_buf(),
+                kind: DecodeKind::Thumbnail,
+                ctx: ctx.clone(),
+            };
+            if self.ensure_workers().send(job).is_err() {
+                if let Some(entry) = self.entries.get_mut(path) {
+                    entry.state = Thumbnail::Failed;
+                }
+            }
+            self.evict_if_needed();
+        }
+        match &self.entries[path].state {
             Thumbnail::Decoding => ThumbnailState::Decoding,
             Thumbnail::Ready(texture) => ThumbnailState::Ready(texture),
             Thumbnail::Failed => ThumbnailState::Failed,
         }
     }
+
+    /// High-resolution texture for the currently open lightbox image (up to
+    /// [`LIGHTBOX_EDGE`]). Kept in a single slot and freed via
+    /// [`Self::clear_lightbox`] when closed.
+    pub fn get_lightbox(&mut self, ctx: &egui::Context, path: &Path) -> ThumbnailState<'_> {
+        let needs_load = !self
+            .lightbox
+            .as_ref()
+            .is_some_and(|(active, _)| active == path);
+        if needs_load {
+            self.lightbox = Some((path.to_path_buf(), Thumbnail::Decoding));
+            let job = DecodeJob {
+                path: path.to_path_buf(),
+                kind: DecodeKind::Lightbox,
+                ctx: ctx.clone(),
+            };
+            if self.ensure_workers().send(job).is_err() {
+                self.lightbox = Some((path.to_path_buf(), Thumbnail::Failed));
+            }
+        }
+        match &self.lightbox.as_ref().expect("lightbox slot initialized").1 {
+            Thumbnail::Decoding => ThumbnailState::Decoding,
+            Thumbnail::Ready(texture) => ThumbnailState::Ready(texture),
+            Thumbnail::Failed => ThumbnailState::Failed,
+        }
+    }
+
+    /// Release the active high-resolution lightbox texture from GPU memory.
+    pub fn clear_lightbox(&mut self) {
+        self.lightbox = None;
+    }
 }
 
-/// Decode a file into a bounded-size RGBA image. The format is sniffed from
-/// the bytes, not the name: cached attachments are named by digest.
-pub fn decode_thumbnail(path: &Path) -> Option<egui::ColorImage> {
+/// Decode a file into a bounded-size RGBA image with longest edge `max_edge`.
+/// The format is sniffed from the bytes, not the name: cached attachments are
+/// named by digest.
+pub fn decode_bounded(path: &Path, max_edge: u32) -> Option<egui::ColorImage> {
     let image = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?
         .decode()
         .ok()?;
-    let image = if image.width().max(image.height()) > THUMBNAIL_EDGE {
-        image.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE)
+    let image = if image.width().max(image.height()) > max_edge {
+        image.thumbnail(max_edge, max_edge)
     } else {
         image
     };
@@ -200,6 +385,12 @@ pub fn decode_thumbnail(path: &Path) -> Option<egui::ColorImage> {
         size,
         rgba.as_flat_samples().as_slice(),
     ))
+}
+
+/// Decode a file into a thumbnail-sized RGBA image ([`THUMBNAIL_EDGE`]).
+#[cfg(test)]
+pub fn decode_thumbnail(path: &Path) -> Option<egui::ColorImage> {
+    decode_bounded(path, THUMBNAIL_EDGE)
 }
 
 #[cfg(test)]
@@ -272,12 +463,25 @@ mod tests {
         );
     }
 
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// Cache files are named by digest, with no extension: the decoder must
     /// sniff the format from the bytes, and shrink big images.
     #[test]
     fn thumbnails_decode_by_content_and_are_bounded() {
-        let dir = std::env::temp_dir().join(format!("blip-thumb-{}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("blip-thumb-{}-{nonce:x}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
         let path = dir.join("0123abcd");
         image::RgbImage::from_pixel(1024, 256, image::Rgb([200, 40, 90]))
             .save_with_format(&path, image::ImageFormat::Png)
@@ -286,8 +490,33 @@ mod tests {
         let decoded = decode_thumbnail(&path).expect("decodes despite no extension");
         assert_eq!(decoded.size, [THUMBNAIL_EDGE as usize, 128]);
 
+        let lightbox = decode_bounded(&path, LIGHTBOX_EDGE).expect("lightbox keeps full 1024px");
+        assert_eq!(lightbox.size, [1024, 256]);
+
         std::fs::write(&path, b"%PDF-1.4 not an image").unwrap();
         assert!(decode_thumbnail(&path).is_none(), "falls back to a tile");
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lru_eviction_drops_oldest_evictable_entries_and_spares_in_flight() {
+        let items = [
+            ("in-flight-oldest", 1u64, false),
+            ("old-ready", 2, true),
+            ("mid-ready", 3, true),
+            ("recent-ready", 4, true),
+        ];
+        let evicted = lru_eviction_keys(
+            items.iter().map(|(k, tick, evict)| (k, *tick, *evict)),
+            items.len(),
+            2,
+        );
+        assert_eq!(evicted, vec![&"old-ready", &"mid-ready"]);
+
+        let none = lru_eviction_keys(
+            items.iter().map(|(k, tick, evict)| (k, *tick, *evict)),
+            2,
+            2,
+        );
+        assert!(none.is_empty());
     }
 }
